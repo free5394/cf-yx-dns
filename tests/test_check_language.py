@@ -7,6 +7,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "check_language.py"
 _spec = importlib.util.spec_from_file_location("check_language", SCRIPT)
 check_language = importlib.util.module_from_spec(_spec)
@@ -55,6 +57,57 @@ class TestMain:
 
         assert check_language.main(["check_language", "src"]) == 0
         assert "通过" in capsys.readouterr().out
+
+
+class TestSyntaxErrors:
+    """语法错误要变成一条 problem，不能把 SyntaxError 抛到 main。"""
+
+    def test_syntax_error_returns_single_problem(self):
+        problems = check_language.scan_source("def broken(:\n", "bad.py")
+
+        assert len(problems) == 1
+        assert problems[0].startswith("bad.py:")
+        assert "无法解析 Python 语法" in problems[0]
+
+    def test_main_keeps_scanning_after_syntax_error(self, monkeypatch, capsys):
+        texts = {
+            "bad.py": "def broken(:\n",
+            "good.py": '"""干净的文件。"""\n',
+        }
+        monkeypatch.setattr(
+            check_language, "collect_targets", lambda roots: [Path(name) for name in texts]
+        )
+        monkeypatch.setattr(
+            check_language.Path, "read_text", lambda self, encoding=None: texts[str(self)]
+        )
+
+        assert check_language.main(["check_language", "src"]) == 1
+        out = capsys.readouterr().out
+        assert "无法解析 Python 语法" in out
+        assert "共 1 处" in out
+
+
+class TestTargets:
+    """命令行给的路径要先判断能不能用，不能直接 traceback。"""
+
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_missing_root_reports_error_and_exits_1(self, monkeypatch, capsys):
+        missing = self.REPO_ROOT / "no-such-dir-xyz"
+
+        assert check_language.main(["check_language", str(missing)]) == 1
+        err = capsys.readouterr().err
+        assert "路径不存在" in err
+        assert "Traceback" not in err
+
+    def test_collect_targets_raises_target_error_for_missing_root(self):
+        with pytest.raises(check_language.TargetError):
+            check_language.collect_targets([self.REPO_ROOT / "no-such-dir-xyz"])
+
+    def test_non_py_file_is_skipped(self, capsys):
+        assert check_language.main(["check_language", str(self.REPO_ROOT / "pyproject.toml")]) == 0
+        err = capsys.readouterr().err
+        assert "跳过非 .py 文件" in err
 
 
 class TestRepositoryIsClean:
