@@ -27,42 +27,43 @@ class TestFetchIpSource:
     def test_success_first_attempt(self, monkeypatch):
         calls = []
 
-        def fake_get(url, timeout):
-            calls.append((url, timeout))
+        def fake_get(url, timeout, follow_redirects):
+            calls.append((url, timeout, follow_redirects))
             return FakeResponse("<html>104.16.1.1</html>")
 
         monkeypatch.setattr(ips.httpx, "get", fake_get)
         assert ips.fetch_ip_source() == "<html>104.16.1.1</html>"
-        assert calls == [(config.DEFAULT_CF_YX_URL, config.DEFAULT_TIMEOUT)]
+        assert calls == [(config.DEFAULT_CF_YX_URL, config.DEFAULT_TIMEOUT, True)]
 
     def test_custom_url_and_timeout(self, monkeypatch):
         monkeypatch.setenv("CF_YX_URL", "https://example.com/list")
         seen = {}
 
-        def fake_get(url, timeout):
+        def fake_get(url, timeout, follow_redirects):
             seen["url"] = url
             seen["timeout"] = timeout
+            seen["follow_redirects"] = follow_redirects
             return FakeResponse("104.16.1.1")
 
         monkeypatch.setattr(ips.httpx, "get", fake_get)
         assert ips.fetch_ip_source(timeout=3) == "104.16.1.1"
-        assert seen == {"url": "https://example.com/list", "timeout": 3}
+        assert seen == {"url": "https://example.com/list", "timeout": 3, "follow_redirects": True}
 
     def test_retries_with_exponential_backoff(self, monkeypatch):
         sleeps = []
-        monkeypatch.setattr(ips.httpx, "get", lambda url, timeout: FakeResponse(status_code=500))
+        monkeypatch.setattr(ips.httpx, "get", lambda url, timeout, follow_redirects: FakeResponse(status_code=500))
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
         assert ips.fetch_ip_source() is None
         assert sleeps == [1, 2, 4, 8]
 
     def test_succeeds_after_retry(self, monkeypatch):
         responses = [FakeResponse(status_code=503), FakeResponse("<html>ok</html>")]
-        monkeypatch.setattr(ips.httpx, "get", lambda url, timeout: responses.pop(0))
+        monkeypatch.setattr(ips.httpx, "get", lambda url, timeout, follow_redirects: responses.pop(0))
         monkeypatch.setattr(ips.time, "sleep", lambda seconds: None)
         assert ips.fetch_ip_source() == "<html>ok</html>"
 
     def test_returns_none_when_all_attempts_raise(self, monkeypatch):
-        def boom(url, timeout):
+        def boom(url, timeout, follow_redirects):
             raise httpx.ConnectError("boom")
 
         monkeypatch.setattr(ips.httpx, "get", boom)
@@ -74,7 +75,7 @@ class TestFetchIpSource:
         sleeps = []
         calls = []
 
-        def boom(url, timeout):
+        def boom(url, timeout, follow_redirects):
             calls.append(url)
             raise TypeError("参数拼错了")
 
@@ -107,7 +108,7 @@ class TestFetchIpSource:
         sleeps = []
         calls = []
 
-        def boom(url, timeout):
+        def boom(url, timeout, follow_redirects):
             calls.append(url)
             raise httpx.InvalidURL("Invalid port: 'abc'")
 
@@ -118,6 +119,68 @@ class TestFetchIpSource:
         assert len(calls) == 1
         assert sleeps == []
         assert "请求 URL 或代理配置无效" in capsys.readouterr().out
+
+    def test_follows_redirects(self, monkeypatch):
+        """301/302 是 CDN 边缘与 http→https 升级的常态：请求带 follow_redirects，3xx 之后仍能拿到页面。"""
+        seen = []
+        responses = [
+            FakeResponse(status_code=301),
+            FakeResponse(status_code=302),
+            FakeResponse("<html>ok</html>"),
+        ]
+
+        def fake_get(url, timeout, follow_redirects):
+            seen.append(follow_redirects)
+            return responses.pop(0)
+
+        monkeypatch.setattr(ips.httpx, "get", fake_get)
+        monkeypatch.setattr(ips.time, "sleep", lambda seconds: None)
+        assert ips.fetch_ip_source() == "<html>ok</html>"
+        assert seen and all(seen)
+
+    @pytest.mark.parametrize("status_code", [400, 403, 404])
+    def test_client_error_fails_fast_without_retry(self, monkeypatch, capsys, status_code):
+        """4xx 是永久性客户端错误：只请求一次、不退避，直接返回 None 交回 CLI。"""
+        sleeps = []
+        calls = []
+
+        def fake_get(url, timeout, follow_redirects):
+            calls.append(url)
+            return FakeResponse(status_code=status_code)
+
+        monkeypatch.setattr(ips.httpx, "get", fake_get)
+        monkeypatch.setattr(ips.time, "sleep", sleeps.append)
+        assert ips.fetch_ip_source(max_retries=5) is None
+        assert len(calls) == 1
+        assert sleeps == []
+        assert f"HTTP {status_code}" in capsys.readouterr().out
+
+    def test_server_error_still_retries(self, monkeypatch):
+        """5xx 可能是瞬时故障，保持指数退避重试。"""
+        sleeps = []
+        calls = []
+
+        def fake_get(url, timeout, follow_redirects):
+            calls.append(url)
+            return FakeResponse(status_code=502)
+
+        monkeypatch.setattr(ips.httpx, "get", fake_get)
+        monkeypatch.setattr(ips.time, "sleep", sleeps.append)
+        assert ips.fetch_ip_source(max_retries=3) is None
+        assert len(calls) == 3
+        assert sleeps == [1, 2]
+
+    @pytest.mark.parametrize("max_retries", [0, -1])
+    def test_invalid_max_retries_reports_without_request(self, monkeypatch, capsys, max_retries):
+        """max_retries < 1 是调用方参数错误：不请求、不 sleep，并说明原因而不是伪装成网络失败。"""
+        calls = []
+        sleeps = []
+        monkeypatch.setattr(ips.httpx, "get", lambda *args, **kwargs: calls.append(args) or FakeResponse("x"))
+        monkeypatch.setattr(ips.time, "sleep", sleeps.append)
+        assert ips.fetch_ip_source(max_retries=max_retries) is None
+        assert calls == []
+        assert sleeps == []
+        assert "max_retries 无效" in capsys.readouterr().out
 
 
 class TestCanonicalize:
@@ -189,6 +252,14 @@ class TestExtractCandidates:
     def test_newline_separated_list(self):
         assert ips.extract_candidates("104.16.1.1\n104.16.2.1") == ["104.16.1.1", "104.16.2.1"]
 
+    def test_html_markup_tokens_are_not_candidates(self):
+        """HTML 里含冒号但没有 IP 字面量形状的片段（href、时间戳、script 路径）不进候选。"""
+        text = (
+            '<html>\n<body>\n<a href="https://example.com/ipTop.html">列表</a>\n'
+            "<title>20:08:00</title>\n<p>104.16.1.1</p>\n</body>\n</html>"
+        )
+        assert ips.extract_candidates(text) == ["104.16.1.1"]
+
 
 class TestParseIpAddresses:
     def test_returns_canonical_list(self):
@@ -213,3 +284,33 @@ class TestParseIpAddresses:
 
     def test_none_for_empty_input(self):
         assert ips.parse_ip_addresses("") is None
+
+    def test_html_page_does_not_leak_markup_into_skipped(self, capsys):
+        """HTML 输入不把标记碎片当候选，因此 skipped 里不会出现 href 之类的片段。"""
+        text = (
+            "<html>\n<body>\n"
+            '<a href="https://example.com">x</a>\n'
+            "<title>20:08:00</title>\n"
+            "<p>104.16.1.1</p>\n"
+            "</body>\n</html>"
+        )
+        assert ips.parse_ip_addresses(text) == ["104.16.1.1"]
+        assert "href" not in capsys.readouterr().out
+
+    def test_skipped_preview_is_capped(self, capsys):
+        """skipped 只列前几个，避免整页标记碎片刷屏。"""
+        text = "<p>" + "</p><p>".join(f"10.0.0.{i}" for i in range(1, 9)) + "</p><p>104.16.1.1</p>"
+        assert ips.parse_ip_addresses(text) == ["104.16.1.1"]
+        out = capsys.readouterr().out
+        assert "已跳过 8 个无效或非公网候选" in out
+        assert out.count("10.0.0.") <= ips.SKIPPED_PREVIEW_LIMIT
+        assert "其余 3 个省略" in out
+
+    def test_repeated_same_address_collapses_to_one(self):
+        """set 去重：同一地址重复出现（含两种 IPv6 写法）只保留一个。"""
+        text = (
+            "<p>"
+            + "</p><p>".join(["104.16.1.1"] * 10 + ["[2606:4700:0:9623:0:0:0:82a0]", "[2606:4700:0:9623::82a0]"])
+            + "</p>"
+        )
+        assert ips.parse_ip_addresses(text) == ["104.16.1.1", "2606:4700:0:9623::82a0"]

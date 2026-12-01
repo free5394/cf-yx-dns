@@ -17,6 +17,13 @@ from . import config
 _IPV4_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 # 方括号包裹的 IPv6 候选，例如 [2606:4700::1]#CF-IPv6_IPDB_1
 _IPV6_BRACKETED_PATTERN = re.compile(r"\[([0-9a-fA-F:]+)\]")
+# 纯文本列表里单条候选的合法形状：只可能是 IP 字面量（十六进制数字、冒号、点）
+_PLAIN_CANDIDATE_PATTERN = re.compile(r"[0-9a-fA-F:.]+")
+# 判断「这是 HTML 页面」的最小依据：出现标签起始符
+_HTML_HINT_PATTERN = re.compile(r"<[a-zA-Z!/]")
+
+# 「已跳过」诊断里最多列出多少个候选，其余只报数量，避免整页标记碎片刷屏
+SKIPPED_PREVIEW_LIMIT = 5
 
 RECORD_TYPE_IPV4 = "A"
 RECORD_TYPE_IPV6 = "AAAA"
@@ -25,8 +32,15 @@ RECORD_TYPE_IPV6 = "AAAA"
 def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
     """抓取优选 IP 来源页面。
 
-    只重试网络层的问题——``httpx.HTTPError``（连接失败、超时、代理错误等）与非 200 状态码，
-    按指数退避（1s/2s/4s/8s）重试，最后一次失败后不再等待。
+    请求带 ``follow_redirects=True``：来源地址常见 301/302（短链、CDN 边缘、http→https 升级），
+    重定向不是失败，交给 ``httpx`` 跟到终点再判断状态码。
+
+    重试只针对**可能自愈**的失败——``httpx.HTTPError``（连接失败、超时、代理错误等）与 5xx，
+    按指数退避（1s/2s/4s/8s）重试，最后一次失败后不再等待。**4xx 是永久性客户端错误**
+    （404/403 之类，重试同一个地址不会变好），打印一次错误后立即返回 None，不进退避。
+
+    ``max_retries < 1`` 是调用方参数错误：不请求、不退避，直接说明原因并返回 None，
+    避免被 CLI 误报成「无法获取优选 IP」。
 
     来源地址或代理配置非法（``httpx.InvalidURL``）属于**配置错误**：重试同一个坏地址不会
     变好，所以直接打印中文错误并返回 None，交给 CLI 沿用既有的「获取失败」路径报错退出——
@@ -45,12 +59,19 @@ def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
     Returns:
         str | None: 页面文本，全部失败返回 None
     """
+    if max_retries < 1:
+        print(f"获取优选 IP 失败: max_retries 无效（{max_retries}），至少需要 1 次尝试")
+        return None
+
     url = config.cf_yx_url()
     for attempt in range(max_retries):
         try:
-            response = httpx.get(url, timeout=timeout)
+            response = httpx.get(url, timeout=timeout, follow_redirects=True)
             if response.status_code == 200:
                 return response.text
+            if 400 <= response.status_code < 500:
+                print(f"获取优选 IP 失败: HTTP {response.status_code}（客户端错误，不重试）")
+                return None
             print(f"获取优选 IP 失败 (尝试 {attempt + 1}/{max_retries}): HTTP {response.status_code}")
         except httpx.InvalidURL as e:
             print(f"获取优选 IP 失败: 请求 URL 或代理配置无效（CF_YX_URL / HTTP_PROXY）: {e}")
@@ -161,6 +182,11 @@ def extract_candidates(text):
     两种输入格式各自走一条明确路径：HTML 页面（IPv4 直接匹配、IPv6 取方括号内内容），
     以及纯文本列表（逗号或换行分隔，用于直接喂 IP 列表的场景）。
 
+    HTML 页面不进入纯文本分支：整页标记里有大量「含冒号且不含空格」的碎片
+    （``href="https://…"``、时间戳、脚本路径），把它们当候选只会让「已跳过」诊断失真。
+    判据是出现标签起始符；纯文本分支还要求单条候选能完整匹配 IP 字面量形状
+    （``[0-9a-fA-F:.]+``）。
+
     Args:
         text: HTML 页面或纯文本
 
@@ -170,11 +196,11 @@ def extract_candidates(text):
     candidates = list(_IPV4_PATTERN.findall(text))
     candidates.extend(_IPV6_BRACKETED_PATTERN.findall(text))
 
-    # 纯文本列表路径：无方括号的 IPv6 也要能识别
-    if "," in text or "\n" in text:
+    # 纯文本列表路径：无方括号的 IPv6 也要能识别；HTML 页面不走这条路径
+    if not _HTML_HINT_PATTERN.search(text) and ("," in text or "\n" in text):
         for item in text.replace("\n", ",").split(","):
             cleaned = _clean_candidate(item)
-            if cleaned and ":" in cleaned:
+            if cleaned and ":" in cleaned and _PLAIN_CANDIDATE_PATTERN.fullmatch(cleaned):
                 candidates.append(cleaned)
 
     return list(dict.fromkeys(candidates))
@@ -183,7 +209,8 @@ def extract_candidates(text):
 def parse_ip_addresses(page_text):
     """解析来源文本，返回可用的优选 IP 列表。
 
-    非公网候选（私有/保留/回环等）与语法非法候选一并过滤，并打印跳过数量。
+    非公网候选（私有/保留/回环等）与语法非法候选一并过滤，并打印跳过数量与最多
+    ``SKIPPED_PREVIEW_LIMIT`` 个样例（其余只报数量）。
     错误归 CLI 报告（stderr）：无可用 IP 时不打印错误，静默返回 None，由 CLI 统一报错。
 
     Args:
@@ -198,18 +225,25 @@ def parse_ip_addresses(page_text):
     candidates = extract_candidates(page_text)
 
     usable = []
+    seen = set()
     skipped = []
     for candidate in candidates:
         canonical = canonicalize(candidate)
         if canonical is None:
             skipped.append(candidate)
-        elif canonical not in usable:
+        elif canonical not in seen:
+            seen.add(canonical)
             usable.append(canonical)
 
     if not usable:
         return None
 
     if skipped:
-        print(f"已跳过 {len(skipped)} 个无效或非公网候选: {skipped}")
+        preview = skipped[:SKIPPED_PREVIEW_LIMIT]
+        omitted = len(skipped) - len(preview)
+        message = f"已跳过 {len(skipped)} 个无效或非公网候选: {preview}"
+        if omitted:
+            message += f"（其余 {omitted} 个省略）"
+        print(message)
     print(f"解析到 {len(usable)} 个有效 IP 地址")
     return usable
