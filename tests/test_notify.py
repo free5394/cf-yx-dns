@@ -82,6 +82,32 @@ class TestPushPlus:
         assert notify.push_plus("正文") is False
         assert "消息推送失败" in capsys.readouterr().err
 
+    @pytest.mark.parametrize(
+        "payload",
+        [[], ["code", "200"], "ok", 200, None],
+    )
+    def test_non_object_json_returns_false(self, monkeypatch, capsys, payload):
+        monkeypatch.setattr(
+            notify.httpx, "post", lambda url, json, timeout: FakeResponse(payload=payload)
+        )
+
+        assert notify.push_plus("正文") is False
+        captured = capsys.readouterr()
+        assert "不是 JSON 对象" in captured.err
+        assert captured.out == ""  # 失败信息只走 stderr，不污染执行结果正文
+
+    def test_invalid_json_message_distinguishes_parse_failure(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            notify.httpx,
+            "post",
+            lambda url, json, timeout: FakeResponse(json_error=ValueError("not json")),
+        )
+
+        assert notify.push_plus("正文") is False
+        err = capsys.readouterr().err
+        assert "不是合法 JSON" in err
+        assert "不是 JSON 对象" not in err
+
     def test_network_error_returns_false(self, monkeypatch, capsys):
         def boom(url, json, timeout):
             raise OSError("network down")

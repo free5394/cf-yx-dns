@@ -16,12 +16,17 @@ SUCCESS_TITLE = "IP优选DNSCF推送"
 FAILURE_TITLE = "cf-yx-dns DNS 更新失败"
 
 
+# 解析失败的哨兵：response.json() 解析 null 时同样返回 None，用 None 兼作"解析失败"
+# 就分不清两种失败，错误文案也会指错方向。
+_PARSE_FAILED = object()
+
+
 def _json_body(response):
-    """尽力解析响应 JSON，非法 JSON 返回 None。"""
+    """尽力解析响应 JSON，非法 JSON 返回 _PARSE_FAILED。"""
     try:
         return response.json()
     except Exception:
-        return None
+        return _PARSE_FAILED
 
 
 def push_plus(content, *, title=SUCCESS_TITLE):
@@ -57,8 +62,12 @@ def push_plus(content, *, title=SUCCESS_TITLE):
         return False
 
     body = _json_body(response)
-    if body is None:
+    if body is _PARSE_FAILED:
         print("消息推送失败: 响应不是合法 JSON", file=sys.stderr)
+        return False
+
+    if not isinstance(body, dict):
+        print(f"消息推送失败: 响应不是 JSON 对象（{type(body).__name__}）", file=sys.stderr)
         return False
 
     if str(body.get("code")) != "200":
