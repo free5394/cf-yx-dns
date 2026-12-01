@@ -2,7 +2,9 @@
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from cloudflare import APIError as CloudflareAPIError
 
 from cf_yx_dns import cf_records, cli
 
@@ -94,12 +96,33 @@ class TestPreconditions:
         assert cli.main([]) == 1
         assert "未解析到有效 IP 地址" in capsys.readouterr().err
 
-    def test_plan_failure_returns_1(self, monkeypatch, env, capsys):
+    def test_plan_api_error_returns_1(self, monkeypatch, env, capsys):
+        """Cloudflare 接口报错仍走原来的提示（#21：只把未知异常让出去）。"""
         stub_source(monkeypatch)
         monkeypatch.setattr(cli.cf_records, "plan_sync", _raise_api_error)
 
         assert cli.main([]) == 1
         assert "获取现有 DNS 记录失败" in capsys.readouterr().err
+
+    def test_plan_http_error_returns_1(self, monkeypatch, env, capsys):
+        """传输层错误（httpx.HTTPError）同样是「获取现有 DNS 记录失败」。"""
+        stub_source(monkeypatch)
+        monkeypatch.setattr(cli.cf_records, "plan_sync", _raise_http_error)
+
+        assert cli.main([]) == 1
+        assert "获取现有 DNS 记录失败" in capsys.readouterr().err
+
+    def test_unexpected_error_keeps_traceback_on_stderr(self, monkeypatch, env, capsys):
+        """编程错误不能被包装成「获取 DNS 记录失败」：traceback 必须留在 stderr（#21）。"""
+        stub_source(monkeypatch)
+        monkeypatch.setattr(cli.cf_records, "plan_sync", _raise_programming_error)
+
+        assert cli.main([]) == 1
+
+        err = capsys.readouterr().err
+        assert "Traceback (most recent call last)" in err
+        assert "boom: 编程错误" in err
+        assert "获取现有 DNS 记录失败" not in err
 
     def test_empty_target_guard_returns_1(self, monkeypatch, env, capsys):
         stub_source(monkeypatch)
@@ -110,7 +133,20 @@ class TestPreconditions:
 
 
 def _raise_api_error(name, target_ips, store):
-    raise RuntimeError("api down")
+    raise CloudflareAPIError("api down", request=_request(), body=None)
+
+
+def _raise_http_error(name, target_ips, store):
+    raise httpx.ConnectError("connection refused")
+
+
+def _raise_programming_error(name, target_ips, store):
+    raise RuntimeError("boom: 编程错误")
+
+
+def _request():
+    """构造一个不发出请求的 httpx 请求对象，供 APIError 使用。"""
+    return httpx.Request("GET", "https://api.cloudflare.com/client/v4/zones/zone-id/dns_records")
 
 
 def _raise_sync_error(name, target_ips, store):
@@ -223,6 +259,56 @@ class TestRealRun:
         # 失败前缀由 apply_sync 内聚产出，CLI 只拼接推送、不再二次加工
         assert pushed["content"] == "失败: ip:104.16.2.2 新增 dns.example.com 失败 - api down"
         assert "存在 1 项 DNS 操作失败" in capsys.readouterr().err
+
+    def test_failure_detection_follows_the_shared_prefix(self, monkeypatch, env, capsys):
+        """退出码判据与消息产出共用同一个常量：改前缀不会让真实失败被当成 exit 0（#2）。"""
+        stub_source(monkeypatch)
+        stub_plan(monkeypatch, make_plan(["104.16.2.2"]))
+        monkeypatch.setattr(cf_records, "FAILURE_PREFIX", "ERROR: ")
+        monkeypatch.setattr(
+            cli.cf_records,
+            "apply_sync",
+            lambda name, plan, store: ["ERROR: ip:104.16.2.2 新增 dns.example.com 失败 - api down"],
+        )
+        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: True)
+
+        assert cli.main([]) == 1
+        assert "存在 1 项 DNS 操作失败" in capsys.readouterr().err
+
+    def test_success_after_prefix_change_is_not_a_failure(self, monkeypatch, env, capsys):
+        """前缀改了也不误判：成功消息不以该前缀开头，退出码仍为 0（#2）。"""
+        stub_source(monkeypatch)
+        stub_plan(monkeypatch, make_plan(["104.16.2.2"]))
+        monkeypatch.setattr(cf_records, "FAILURE_PREFIX", "ERROR: ")
+        monkeypatch.setattr(
+            cli.cf_records,
+            "apply_sync",
+            lambda name, plan, store: [f"ip:104.16.2.2 解析 {name} 成功"],
+        )
+        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: True)
+
+        assert cli.main([]) == 0
+        assert "DNS 操作失败" not in capsys.readouterr().err
+
+    def test_messages_are_printed_one_per_line(self, monkeypatch, env, capsys):
+        """多条结果按行打印，而不是把 list 的 repr 压成一行（#3）。"""
+        stub_source(monkeypatch)
+        stub_plan(monkeypatch, make_plan(["104.16.2.2"]))
+        monkeypatch.setattr(
+            cli.cf_records,
+            "apply_sync",
+            lambda name, plan, store: [
+                f"ip:104.16.2.2 解析 {name} 成功",
+                "ip:104.16.1.1 删除旧记录成功",
+            ],
+        )
+        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: True)
+
+        assert cli.main([]) == 0
+
+        out = capsys.readouterr().out
+        assert f"ip:104.16.2.2 解析 {NAME} 成功\nip:104.16.1.1 删除旧记录成功" in out
+        assert "['ip:" not in out
 
     def test_no_changes_skips_push(self, monkeypatch, env):
         stub_source(monkeypatch)

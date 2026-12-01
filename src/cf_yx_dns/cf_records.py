@@ -16,12 +16,17 @@
 记录存储把它翻成 ``RecordAlreadyExists``，同步层复查到设置一致的记录后按成功处理。
 """
 
+import sys
 from dataclasses import dataclass, field
 
 from . import ips
 
 # 本工具管辖的记录类型
 MANAGED_TYPES = (ips.RECORD_TYPE_IPV4, ips.RECORD_TYPE_IPV6)
+
+# 失败消息的统一前缀：消息在这里产出、CLI 在这里判定，两边共用同一个常量。
+# 分开各写一份字面量时，改文案就会让真实失败被漏判成成功（退出码 0）。
+FAILURE_PREFIX = "失败: "
 
 
 class DnsSyncError(RuntimeError):
@@ -42,6 +47,14 @@ class RecordAlreadyExists(RuntimeError):
     def __init__(self, message, code):
         super().__init__(message)
         self.code = code
+
+
+class RecordNotFound(RuntimeError):
+    """记录存储报告「要删的记录已不存在」。
+
+    由记录存储实现抛出（它才认识 SDK 的状态码），同步层据此把删除按成功处理：目标状态
+    「这条旧记录不在了」已经达成，重叠运行或人工在控制台删过都会走到这里。
+    """
 
 
 @dataclass(frozen=True)
@@ -96,11 +109,13 @@ def _canonical_create_target(name, ip):
         tuple[str, str]: (记录类型, 规范化 IP)
 
     Raises:
-        DnsSyncError: 记录名或 IP 非法
+        DnsSyncError: 记录名为空，或 IP 非法
     """
+    if not name:
+        raise DnsSyncError(f"记录名非法: {name!r}")
     addr = ips.parse_ip(ip)
-    if not name or addr is None:
-        raise DnsSyncError(f"记录名或 IP 非法: {ip!r}")
+    if addr is None:
+        raise DnsSyncError(f"IP 非法: {ip!r}")
     return ips.record_type(addr), str(addr)
 
 
@@ -176,7 +191,7 @@ def _resolve_proxied(existing_records, record_type):
     if len(values) == 1:
         return values.pop()
     if len(values) > 1:
-        print(f"警告: 现有 {record_type} 记录的 proxied 取值不一致，新建记录使用 False")
+        print(f"警告: 现有 {record_type} 记录的 proxied 取值不一致，新建记录使用 False", file=sys.stderr)
     return False
 
 
@@ -221,7 +236,8 @@ def _has_identical_record(store, name, record_type, content, proxied):
     也回同一个码，直接当成功就会掩盖「目标其实没达成」。所以吞掉之前先看一眼实际记录。
 
     复查本身失败（列记录报错）时返回 False —— 无法确认就按失败处理（fail-closed），宁可
-    报红一次，也不要把未知状态记成成功。
+    报红一次，也不要把未知状态记成成功。失败原因打到 stderr：否则「按失败处理」的结果
+    看起来和「设置确实不一致」一模一样，排查时无从下手。
 
     Args:
         store: 记录存储（用到「列出记录名下的管辖记录」这一操作）
@@ -236,7 +252,8 @@ def _has_identical_record(store, name, record_type, content, proxied):
     target = (record_type, _content_key(content), proxied)
     try:
         records = store.list_records(name)
-    except Exception:
+    except Exception as error:
+        print(f"警告: 复查 {name} 现有记录失败，本次按新增失败处理: {error}", file=sys.stderr)
         return False
     return any((record.type, _content_key(record.content), record.proxied) == target for record in records)
 
@@ -254,7 +271,7 @@ def apply_sync(name, plan, store):
     执行会重新收敛；因此不做按记录类型的部分删除，避免出现「A 删了、AAAA 留着」这种
     更难解释的半收敛状态。
 
-    消息在此一次性产出最终文案（失败消息自带「失败: 」前缀），推送内容只有一个来源，
+    消息在此一次性产出最终文案（失败消息自带 ``FAILURE_PREFIX`` 前缀），推送内容只有一个来源，
     CLI 不再二次加工。
 
     例外是「内容完全相同的记录已存在」（Cloudflare 81058，由记录存储翻成
@@ -279,7 +296,7 @@ def apply_sync(name, plan, store):
         try:
             record_type, content = _canonical_create_target(name, ip)
         except Exception as e:
-            messages.append(f"失败: ip:{ip} 新增 {name} 失败 - {e}")
+            messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
             create_failed = True
             continue
         proxied = plan.proxied_by_type.get(record_type, False)
@@ -287,13 +304,13 @@ def apply_sync(name, plan, store):
             store.create_record(name, record_type, content, proxied=proxied)
         except RecordAlreadyExists as error:
             if not _has_identical_record(store, name, record_type, content, proxied):
-                messages.append(f"失败: ip:{ip} 新增 {name} 失败 - {error}")
+                messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {error}")
                 create_failed = True
                 continue
             messages.append(f"ip:{content} 已存在 {name}（Cloudflare {error.code}），视为成功")
             continue
         except Exception as e:
-            messages.append(f"失败: ip:{ip} 新增 {name} 失败 - {e}")
+            messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
             create_failed = True
             continue
         messages.append(f"ip:{content} 解析 {name} 成功")
@@ -308,8 +325,13 @@ def apply_sync(name, plan, store):
     for record in plan.to_delete:
         try:
             store.delete_record(record.id)
-            messages.append(f"ip:{record.content} 删除旧记录成功")
+        except RecordNotFound:
+            # 记录已经不在了：删除的意图已达成，按成功记账（重叠运行、人工删过都会到这里）
+            messages.append(f"ip:{record.content} 删除旧记录成功（记录已不存在）")
+            continue
         except Exception as e:
-            messages.append(f"失败: ip:{record.content} 删除旧记录失败 - {e}")
+            messages.append(f"{FAILURE_PREFIX}ip:{record.content} 删除旧记录失败 - {e}")
+            continue
+        messages.append(f"ip:{record.content} 删除旧记录成功")
 
     return messages

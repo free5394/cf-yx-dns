@@ -16,9 +16,14 @@ HTTP 传输）—— 它是仓库里唯一一条这样的测试，SDK 变化时�
 
 import time
 
-from cloudflare import APIStatusError, Cloudflare
+import httpx
+from cloudflare import APIError, APIStatusError, Cloudflare
 
-from .cf_records import MANAGED_TYPES, ManagedRecord, RecordAlreadyExists
+from .cf_records import MANAGED_TYPES, ManagedRecord, RecordAlreadyExists, RecordNotFound
+
+# 外部依赖报错的判据：接口层（``APIError``）与传输层（``httpx.HTTPError``）。由本层导出，
+# 上层据此把「调用外部服务失败」与「编程错误」分开 —— 接触 SDK 的仍然只有这一层。
+TRANSPORT_ERRORS = (APIError, httpx.HTTPError)
 
 # 新建记录的 TTL（秒）：只属于 Cloudflare 的参数，留在本实现里
 DEFAULT_TTL = 300
@@ -30,6 +35,36 @@ DEFAULT_TTL = 300
 # 81057 "Record already exists." 的语义**尚未实测**（certbot 把它与 81058 并列按成功兜底，
 # 但那是猜的）：不纳入判据，抛出去才是对的。真要用，先补一次实测。
 DUPLICATE_RECORD_CODES = frozenset({81058})
+
+
+# 「记录不存在」的错误码：81044（DNS 记录查不到）。404 状态码本身已是充分判据，
+# 这里额外认错误码，是为了覆盖 API 用 4xx 其它状态返回同一语义的情况。
+RECORD_NOT_FOUND_CODES = frozenset({81044})
+
+
+def _is_record_not_found(error):
+    """判断异常是否为「记录不存在」。
+
+    404 状态码直接判定；其余状态码再读响应体里的错误码。不匹配文案：文案随 API 版本变，
+    而 404 与错误码是稳定契约。
+
+    Args:
+        error: 记录存储的写操作抛出的异常
+
+    Returns:
+        bool: 记录已不存在时为 True
+    """
+    if not isinstance(error, APIStatusError):
+        return False
+    if error.status_code == 404:
+        return True
+    body = error.body
+    if not isinstance(body, dict):
+        return False
+    errors = body.get("errors")
+    if not isinstance(errors, list):
+        return False
+    return any(isinstance(item, dict) and item.get("code") in RECORD_NOT_FOUND_CODES for item in errors)
 
 
 def _duplicate_record_code(error):
@@ -163,6 +198,13 @@ class CloudflareRecordStore:
             None: 成功即返回，失败抛异常
 
         Raises:
-            cloudflare.APIError: Cloudflare 接口报错
+            RecordNotFound: 记录已不存在（404 / 81044）—— 删除意图已达成，由同步层按成功处理
+            cloudflare.APIError: 其余 Cloudflare 接口报错
         """
-        self._client_instance().dns.records.delete(dns_record_id=record_id, zone_id=self._zone_id)
+        try:
+            self._client_instance().dns.records.delete(dns_record_id=record_id, zone_id=self._zone_id)
+        except APIStatusError as error:
+            if not _is_record_not_found(error):
+                raise
+            # 翻成领域异常：状态码判据留在本层，怎么处理由同步层决定
+            raise RecordNotFound(str(error)) from error

@@ -17,7 +17,7 @@ import pytest
 from cloudflare import APIStatusError, Cloudflare
 
 from cf_yx_dns import cf_record_store, cf_records
-from cf_yx_dns.cf_records import DnsSyncError, ManagedRecord, RecordAlreadyExists, SyncPlan
+from cf_yx_dns.cf_records import DnsSyncError, ManagedRecord, RecordAlreadyExists, RecordNotFound, SyncPlan
 
 NAME = "dns.example.com"
 
@@ -193,7 +193,7 @@ class TestPlanSync:
                                  make_record("rec-2", "104.16.1.2", proxied=False)])
         plan = cf_records.plan_sync(NAME, ["104.16.1.1", "104.16.1.2", "104.16.2.2"], store)
         assert plan.proxied_by_type == {"A": False}
-        assert "proxied 取值不一致" in capsys.readouterr().out
+        assert "proxied 取值不一致" in capsys.readouterr().err
 
     def test_plan_is_empty_when_records_already_match(self):
         """记录已与优选 IP 一致：计划为空。"""
@@ -295,7 +295,18 @@ class TestApplySync:
 
         messages = cf_records.apply_sync(NAME, plan, store)
 
-        assert messages == [f"失败: ip:999.1.1.1 新增 {NAME} 失败 - 记录名或 IP 非法: '999.1.1.1'"]
+        assert messages == [f"失败: ip:999.1.1.1 新增 {NAME} 失败 - IP 非法: '999.1.1.1'"]
+        assert store.created == []
+
+    def test_invalid_name_reports_the_name_not_the_ip(self):
+        """记录名非法时错误必须指向记录名：报成「IP 非法」会把人带去查错的输入（#8）。"""
+        plan = SyncPlan(to_create=["104.16.2.2"], proxied_by_type={"A": False})
+        store = FakeRecordStore()
+
+        messages = cf_records.apply_sync("", plan, store)
+
+        assert "记录名非法: ''" in messages[0]
+        assert "IP 非法" not in messages[0]
         assert store.created == []
 
 
@@ -344,8 +355,8 @@ class TestApplySyncDuplicateRecord:
         assert messages[1] == "跳过: 新增阶段存在失败，本次不删除 1 条旧记录（保持现有解析，待下次执行收敛）"
         assert store.deleted == []
 
-    def test_recheck_failure_keeps_it_a_failure(self):
-        """复查本身报错时无法确认状态：按失败处理，宁可报红一次。"""
+    def test_recheck_failure_keeps_it_a_failure(self, capsys):
+        """复查本身报错时无法确认状态：按失败处理，宁可报红一次；原因要留痕（#6）。"""
         plan = SyncPlan(to_create=["104.16.2.2"], proxied_by_type={"A": False})
         store = FakeRecordStore(
             [make_record(record_id="rec-9", content="104.16.2.2")],
@@ -356,6 +367,45 @@ class TestApplySyncDuplicateRecord:
         messages = cf_records.apply_sync(NAME, plan, store)
 
         assert messages == [f"失败: ip:104.16.2.2 新增 {NAME} 失败 - An identical record already exists."]
+        err = capsys.readouterr().err
+        assert "警告" in err and "list boom" in err
+
+
+# --- 失败前缀与删除幂等（#2、#27）------------------------------------------
+
+
+class TestFailurePrefix:
+    """失败消息的前缀只有一个来源，CLI 不再硬编码同一段文本（#2）。"""
+
+    def test_failure_messages_start_with_the_shared_prefix(self):
+        plan = SyncPlan(to_create=["104.16.2.2"], proxied_by_type={"A": False})
+        store = FakeRecordStore(create_error=RuntimeError("boom"))
+
+        messages = cf_records.apply_sync(NAME, plan, store)
+
+        assert messages[0].startswith(cf_records.FAILURE_PREFIX)
+        assert cf_records.FAILURE_PREFIX == "失败: "
+
+
+class TestApplySyncDeleteGone:
+    """删除阶段撞上「记录已经不在了」（HTTP 404）算成功，不算失败（#27）。"""
+
+    def test_record_not_found_on_delete_is_success(self):
+        plan = SyncPlan(to_delete=[make_record(content="104.16.1.1")], proxied_by_type={})
+        store = FakeRecordStore(delete_error=RecordNotFound("Record does not exist"))
+
+        messages = cf_records.apply_sync(NAME, plan, store)
+
+        assert messages == ["ip:104.16.1.1 删除旧记录成功（记录已不存在）"]
+        assert not any(message.startswith(cf_records.FAILURE_PREFIX) for message in messages)
+
+    def test_other_delete_errors_still_fail(self):
+        plan = SyncPlan(to_delete=[make_record(content="104.16.1.1")], proxied_by_type={})
+        store = FakeRecordStore(delete_error=RuntimeError("boom"))
+
+        messages = cf_records.apply_sync(NAME, plan, store)
+
+        assert messages == ["失败: ip:104.16.1.1 删除旧记录失败 - boom"]
 
 
 # --- Cloudflare 记录存储实现 ----------------------------------------------
@@ -505,6 +555,54 @@ class TestCloudflareRecordStore:
 
         assert not isinstance(excinfo.value, RecordAlreadyExists)
 
+    def test_delete_maps_404_to_record_not_found(self, monkeypatch):
+        """删除返回 404（记录已不在）翻成 RecordNotFound，由同步层按成功处理（#27）。"""
+        monkeypatch.setattr(
+            cf_record_store,
+            "Cloudflare",
+            lambda api_token: Cloudflare(
+                api_token=api_token,
+                http_client=httpx.Client(transport=httpx.MockTransport(_status_handler(404))),
+            ),
+        )
+        store = cf_record_store.CloudflareRecordStore(api_token="token", zone_id="zone-id")
+
+        with pytest.raises(RecordNotFound):
+            store.delete_record("rec-gone")
+
+    def test_delete_reraises_other_status_errors(self, monkeypatch):
+        """5xx 等其它错误原样抛出：只有「记录不存在」才是幂等成功。"""
+        monkeypatch.setattr(
+            cf_record_store,
+            "Cloudflare",
+            lambda api_token: Cloudflare(
+                api_token=api_token,
+                http_client=httpx.Client(transport=httpx.MockTransport(_status_handler(500))),
+            ),
+        )
+        store = cf_record_store.CloudflareRecordStore(api_token="token", zone_id="zone-id")
+
+        with pytest.raises(APIStatusError) as excinfo:
+            store.delete_record("rec-1")
+
+        assert not isinstance(excinfo.value, RecordNotFound)
+
+    def test_delete_404_through_apply_sync_is_success(self, monkeypatch):
+        """端到端：真实 SDK 的 404 穿过适配器后按成功处理，退出码路径不再报失败。"""
+        monkeypatch.setattr(
+            cf_record_store,
+            "Cloudflare",
+            lambda api_token: Cloudflare(
+                api_token=api_token,
+                http_client=httpx.Client(transport=httpx.MockTransport(_status_handler(404))),
+            ),
+        )
+        store = cf_record_store.CloudflareRecordStore(api_token="token", zone_id="zone-id")
+        plan = SyncPlan(to_delete=[ManagedRecord("a-1", NAME, "A", "104.16.1.1", False)], proxied_by_type={})
+
+        messages = cf_records.apply_sync(NAME, plan, store)
+
+        assert messages == ["ip:104.16.1.1 删除旧记录成功（记录已不存在）"]
 
     def test_duplicate_error_from_api_is_success_through_apply_sync(self, monkeypatch):
         """端到端：真实 SDK 异常（响应体带 81058）穿过适配器后按成功处理，不进「失败: 」。"""
@@ -544,6 +642,16 @@ def _duplicate_record_handler():
         is_first_a_page = params.get("type") == "A" and page == 1
         records = [_payload("a-9", "104.16.2.2", "A", False)] if is_first_a_page else []
         return httpx.Response(200, json=_envelope(records, _result_info(page)))
+
+    return handler
+
+
+def _status_handler(status):
+    """返回固定 HTTP 状态码的失败响应（删除路径用）。"""
+
+    def handler(request):
+        body = {"success": False, "errors": [{"code": 1000, "message": "…"}], "messages": [], "result": None}
+        return httpx.Response(status, json=body)
 
     return handler
 

@@ -11,6 +11,7 @@
 
 import argparse
 import sys
+import traceback
 
 from dotenv import load_dotenv
 
@@ -108,8 +109,13 @@ def main(argv=None):
     except cf_records.DnsSyncError as e:
         print(f"错误: {e}", file=sys.stderr)
         return 1
-    except Exception as e:
+    except cf_record_store.TRANSPORT_ERRORS as e:
+        # 只有「外部依赖报错」才翻成这句人话；编程错误不能混进来，否则 traceback 会被
+        # 一句「获取现有 DNS 记录失败」盖掉，真正的 bug 从此无从查起。
         print(f"获取现有 DNS 记录失败: {e}", file=sys.stderr)
+        return 1
+    except Exception:
+        print(traceback.format_exc(), file=sys.stderr)
         return 1
 
     if args.dry_run:
@@ -126,13 +132,13 @@ def main(argv=None):
 
     messages = cf_records.apply_sync(name, plan, store)
     if messages:
-        print(messages)
+        print("\n".join(messages))
         # 推送失败不改退出码（领域约定见 GLOSSARY「推送通道」），但要在 stderr 留一条
         # 总结结论：否则「DNS 已更新、通知没发出去」这种失联只能靠翻 notify 的细节行看出来。
         if notify.push_plus("\n".join(messages)) is False:
             print("警告: 同步结果推送失败（DNS 操作已按上方列表执行）", file=sys.stderr)
 
-    errors = [message for message in messages if message.startswith("失败: ")]
+    errors = [message for message in messages if message.startswith(cf_records.FAILURE_PREFIX)]
     if errors:
         print(f"错误: 存在 {len(errors)} 项 DNS 操作失败", file=sys.stderr)
         return 1
