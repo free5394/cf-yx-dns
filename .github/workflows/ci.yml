@@ -6,11 +6,29 @@ on:
   pull_request:
     branches: [main]
 
+# 并发边界（#10）：同一分支/PR 的旧运行会被新运行取消，不再排队空占 runner。
+# group 取 workflow 名 + ref，不同分支、不同 PR 之间互不影响。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    # 兜底（#29）：挂住的步骤最多占用 15 分钟 runner，与 dns_cf.yml 的口径一致。
+    timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      # 单个版本失败不取消其余版本，一次就能看全矩阵结果。
+      fail-fast: false
+      matrix:
+        # requires-python 声明 >=3.10，下限必须真的被测到（#30）；下限与 .python-version 对齐。
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    env:
+      # UV_PYTHON 优先级高于仓库里的 .python-version；不设这一项，
+      # uv 会按 .python-version 建环境，矩阵就成了摆设。
+      UV_PYTHON: ${{ matrix.python-version }}
 
     steps:
       - name: "Checkout"
@@ -18,6 +36,8 @@ jobs:
 
       - name: 安装 uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
 
       - name: 安装项目
         run: uv sync --locked --dev
@@ -26,6 +46,8 @@ jobs:
         run: uv run ruff check .
 
       - name: 工作流检查
+        # 只在一个矩阵项上跑：actionlint 的结果与 Python 版本无关，五个版本跑五遍是重复劳动。
+        if: matrix.python-version == '3.12'
         uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
 
       - name: 运行测试

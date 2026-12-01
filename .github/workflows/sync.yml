@@ -11,16 +11,29 @@ on:
         - cron: "0 0 * * *" # every day
     workflow_dispatch:
 
+# 并发边界（#31）：定时与手动 dispatch 共用同一个固定 group，后到的排队等待而不是并发跑。
+# cancel-in-progress: false 表示正在合并/推送的那轮不会被后来的取消——合并被中途打断比排队更危险。
+concurrency:
+    group: upstream-sync
+    cancel-in-progress: false
+
 jobs:
     sync_latest_from_upstream:
         name: Sync latest commits from upstream repo
         runs-on: ubuntu-latest
         if: ${{ github.event.repository.fork }}
+        # 兜底（#29）：合并/推送挂住时最多占 10 分钟 runner。
+        timeout-minutes: 10
 
         steps:
             # Step 1: run a standard checkout action
             - name: Checkout target repo
               uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+              # 取全量历史（#42 验证）：fork 停更超过同步动作的 shallow_since（默认 1 month）且自身带有提交
+              # （同步动作自己产生的合并提交也算）时，默认 fetch-depth: 1 会让随后的 git pull --unshallow
+              # 判定为无关历史而报 "refusing to merge unrelated histories"；本类场景下全量历史可正常合并。
+              with:
+                  fetch-depth: 0
 
             # Step 2: run the sync action
             - name: Sync upstream changes
@@ -30,13 +43,25 @@ jobs:
                   upstream_sync_repo: free5394/cf-yx-dns
                   upstream_sync_branch: main
                   target_sync_branch: main
-                  target_repo_token: ${{ secrets.GITHUB_TOKEN }} # automatically generated, no need to set
+                  # 用内建 token，不再引用 secrets.GITHUB_TOKEN（#32）。注意内建 token 触发的 push
+                  # 不会连锁触发下游 workflow；若将来需要连锁触发，再单独评估 PAT/App token 并记录决策。
+                  target_repo_token: ${{ github.token }}
 
                   # Set test_mode true to run tests instead of the true action!!
                   test_mode: false
 
+            # 失败归因（#11）：只有同步动作本身失败，才谈得上「上游 workflow 变更导致 GitHub 暂停」；
+            # checkout 或网络失败时 steps.sync.outcome 不是 failure，这一步不执行，不再输出误导性文案。
             - name: Sync check
-              if: failure()
+              if: failure() && steps.sync.outcome == 'failure'
               run: |
                   echo "[Error] 由于上游仓库的 workflow 文件变更，导致 GitHub 自动暂停了本次自动更新，你需要手动 Sync Fork 一次。"
+                  echo "[Info] 失败步骤: Sync upstream changes（aormsby/Fork-Sync-With-Upstream-action）"
+                  exit 1
+
+            # 前置步骤（checkout / runner 环境）失败时的提示：与上游 workflow 变更无关，不要按 Sync Fork 处理。
+            - name: 前置步骤失败提示
+              if: failure() && steps.sync.outcome != 'failure'
+              run: |
+                  echo "[Error] 同步前置步骤失败（checkout 或 runner 环境），与上游 workflow 变更无关，请查看上方日志。"
                   exit 1

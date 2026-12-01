@@ -29,9 +29,17 @@ jobs:
         steps:
             - name: "Checkout"
               uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+              with:
+                  # 不把 token 写进 .git/config（#13）：本 job 有 actions: write，后续第三方 action
+                  # 与脚本若复用 git 凭据，越权面就多一层。这个 job 只读代码，不需要推送。
+                  persist-credentials: false
 
             - name: 安装 uv
               uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+              with:
+                  # 缓存 uv 的下载与解析结果（#12）：本工作流每 6 小时跑一次，
+                  # 不缓存就每次都重新下载同一批依赖。
+                  enable-cache: true
 
             - name: 安装项目
               run: uv sync --locked --dev
@@ -45,20 +53,44 @@ jobs:
                   PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
               run: uv run src/dnscf.py
 
-            - name: 失败时推送告警
-              if: failure()
-              env:
-                  PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
-                  CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
-                  CF_DNS_NAME: ${{ secrets.CF_DNS_NAME }}
-              # --no-sync：跳过 uv run 自带的环境同步——uv sync 本身失败（如锁文件不匹配）时，
-              # 失败分支若再走一遍同步只会同样失败，告警永远发不出去（告警自举）
-              run: uv run --no-sync src/dnscf.py --notify-failure "DNS 更新任务执行失败，请检查 Actions 日志"
-
+            # 清理步骤始终执行（#33）：失败或取消时也要跑，否则失败运行会一直堆着；
+            # 本步只依赖 actions: write，与上面的告警没有先后依赖。
             - name: Delete old workflow runs
+              if: always()
               uses: Mattraks/delete-workflow-runs@0cf693bc9909e5e867ee8f27b813224ba862939c # v2
               with:
                   token: ${{ secrets.GITHUB_TOKEN }}
                   repository: ${{ github.repository }}
                   retain_days: 7
                   keep_minimum_runs: 1
+
+    # 失败告警（#34）：独立 job，只用 curl 直连 PushPlus，不依赖 checkout / uv sync / 项目代码。
+    # 原来在 build job 里跑 `uv run --no-sync src/dnscf.py --notify-failure`：一旦锁文件不匹配
+    # 或网络失败，项目根本导入不了，告警永远发不出去——失败链路的最后一环不能依赖失败链路本身。
+    notify_failure:
+        needs: build
+        if: always() && needs.build.result == 'failure'
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions: {}
+        steps:
+            - name: 推送失败告警
+              env:
+                  PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+                  CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+                  CF_DNS_NAME: ${{ secrets.CF_DNS_NAME }}
+                  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "${PUSHPLUS_TOKEN:-}" ]; then
+                    echo "PUSHPLUS_TOKEN 未设置，跳过失败告警" >&2
+                    exit 0
+                  fi
+                  content=$(printf '## DNS 更新任务失败\n\n- 记录名: %s\n- Zone: %s\n- 原因: build job 失败，请检查 Actions 日志\n- 运行: %s\n' \
+                    "${CF_DNS_NAME:-(未设置 CF_DNS_NAME)}" "${CF_ZONE_ID:-(未设置 CF_ZONE_ID)}" "$RUN_URL")
+                  payload=$(jq -n --arg token "$PUSHPLUS_TOKEN" --arg content "$content" \
+                    '{token: $token, title: "cf-yx-dns DNS 更新失败", content: $content, template: "markdown", channel: "wechat"}')
+                  # body 走 stdin（--data-binary @-）：token 不出现在 curl 的进程参数里。
+                  curl -sS --fail-with-body --max-time 20 \
+                    -H 'Content-Type: application/json' --data-binary @- \
+                    https://www.pushplus.plus/send <<<"$payload"
