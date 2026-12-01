@@ -293,6 +293,8 @@ actionlint -no-color -oneline
 
 本项目基于 [Apache License 2.0](LICENSE) 开源许可。
 
+Copyright 2026 free5394。版权与归属声明见 [`NOTICE`](NOTICE)。
+
 ## 致谢
 
 - [Cloudflare](https://www.cloudflare.com/) - DNS 服务提供商
