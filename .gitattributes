@@ -1,3 +1,4 @@
 # Windows 上 core.autocrlf=true 会把检出的行尾换成 CRLF；
 # 钩子是 bash 脚本，CRLF 会让它报 bad interpreter 而跑不起来。
-.githooks/* text eol=lf
+# 用 ** 覆盖子目录（如 .githooks/lib/*.sh）；单星号只匹配一层，漏掉子目录。
+.githooks/** text eol=lf
