@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "cf-yx-dns"
 version = "0.1.0"
@@ -20,8 +24,14 @@ dependencies = [
     "python-dotenv>=1.2.2",
 ]
 
+[project.scripts]
+cf-yx-dns = "cf_yx_dns.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8.4", "ruff>=0.14"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

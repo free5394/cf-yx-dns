@@ -56,6 +56,7 @@ cf-yx-dns 是一个用于自动获取 Cloudflare 优选 IP 并更新 DNS 记录�
 ├── .python-version         # Python 版本指定
 ├── .gitignore              # Git 忽略配置
 ├── LICENSE                 # Apache 2.0 许可证
+├── NOTICE                  # 版权与归属声明
 └── README.md               # 项目文档
 ```
 
@@ -81,6 +82,18 @@ uv sync --locked --dev
 # 复制环境变量模板
 cp .env.example .env
 ```
+
+安装后项目会注册 `cf-yx-dns` 命令（见 `pyproject.toml` 的 `[project.scripts]`），无需手动设置 `PYTHONPATH`：
+
+```bash
+# 查看帮助
+uv run cf-yx-dns --help
+
+# 已把本仓库装进环境时，也可直接用命令名调用
+cf-yx-dns --dry-run
+```
+
+未安装到环境时，等价入口是 `uv run src/dnscf.py` 与 `uv run python -m cf_yx_dns`。
 
 ### GitHub Actions 部署
 
@@ -140,6 +153,10 @@ PUSHPLUS_TOKEN=your_pushplus_token
 ### 本地运行
 
 ```bash
+# 安装后命令入口（推荐）
+uv run cf-yx-dns
+
+# 等价入口
 uv run src/dnscf.py
 ```
 
@@ -147,14 +164,14 @@ uv run src/dnscf.py
 
 ```bash
 # 仅显示将要新增/删除的 DNS 记录，不实际修改
-uv run src/dnscf.py --dry-run
+uv run cf-yx-dns --dry-run
 ```
 
 ### 检查模式
 
 ```bash
 # 存在差量时以 1 退出，无差量以 0 退出；同样不修改 DNS
-uv run src/dnscf.py --check
+uv run cf-yx-dns --check
 ```
 
 ### GitHub Actions 自动执行
