@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 # 并发边界（#10）：同一分支/PR 的旧运行会被新运行取消，不再排队空占 runner。
 # group 取 workflow 名 + ref，不同分支、不同 PR 之间互不影响。
@@ -44,6 +44,10 @@ jobs:
 
       - name: 代码检查
         run: uv run ruff check .
+
+      - name: 提交前钩子语法检查
+        if: matrix.python-version == '3.12'
+        run: bash -n .githooks/pre-commit
 
       - name: 工作流检查
         # 只在一个矩阵项上跑：actionlint 的结果与 Python 版本无关，五个版本跑五遍是重复劳动。

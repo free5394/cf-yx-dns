@@ -24,14 +24,13 @@ jobs:
         timeout-minutes: 15
         permissions:
             contents: read
-            actions: write
 
         steps:
             - name: "Checkout"
               uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
               with:
-                  # 不把 token 写进 .git/config（#13）：本 job 有 actions: write，后续第三方 action
-                  # 与脚本若复用 git 凭据，越权面就多一层。这个 job 只读代码，不需要推送。
+                  # 不把 token 写进 .git/config（#13）：这个 job 只读代码，不需要推送；
+                  # 后续第三方 action 与脚本若复用 git 凭据，越权面就多一层。
                   persist-credentials: false
 
             - name: 安装 uv
@@ -52,18 +51,6 @@ jobs:
                   CF_YX_URL: ${{ secrets.CF_YX_URL }}
                   PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
               run: uv run src/dnscf.py
-
-            # 清理步骤始终执行（#33）：失败或取消时也要跑，否则失败运行会一直堆着；
-            # 本步只依赖 actions: write，与上面的告警没有先后依赖。
-            - name: Delete old workflow runs
-              if: always()
-              continue-on-error: true
-              uses: Mattraks/delete-workflow-runs@0cf693bc9909e5e867ee8f27b813224ba862939c # v2
-              with:
-                  token: ${{ secrets.GITHUB_TOKEN }}
-                  repository: ${{ github.repository }}
-                  retain_days: 7
-                  keep_minimum_runs: 1
 
     # 失败告警（#34）：独立 job，只用 curl 直连 PushPlus，不依赖 checkout / uv sync / 项目代码。
     # 原来在 build job 里跑 `uv run --no-sync src/dnscf.py --notify-failure`：一旦锁文件不匹配
@@ -95,3 +82,28 @@ jobs:
                   curl -sS --fail-with-body --max-time 20 \
                     -H 'Content-Type: application/json' --data-binary @- \
                     https://www.pushplus.plus/send <<<"$payload"
+
+    # 清理旧运行（#33）：始终执行，失败或取消时也要跑，否则失败运行会一直堆着。
+    # 单独成 job 是为了把 actions: write 从跑项目代码的 build job 里摘出去：
+    # 第三方依赖、脚本与 checkout 凭据都不再和写权限同处一个 job。
+    cleanup:
+        needs: build
+        if: always()
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            actions: write
+        steps:
+            - name: Delete old workflow runs
+              id: cleanup
+              continue-on-error: true
+              uses: Mattraks/delete-workflow-runs@0cf693bc9909e5e867ee8f27b813224ba862939c # v2
+              with:
+                  token: ${{ secrets.GITHUB_TOKEN }}
+                  repository: ${{ github.repository }}
+                  retain_days: 7
+                  keep_minimum_runs: 1
+
+            - name: 清理失败告警
+              if: always() && steps.cleanup.outcome == 'failure'
+              run: echo "::warning::清理旧工作流运行失败，请检查 cleanup job 日志（不影响同步结果）。"
