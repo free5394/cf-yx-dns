@@ -2,11 +2,10 @@
 
 退出码约定：
 - 0：成功；--dry-run 差量算出后恒为 0；--check 无差量时为 0；没有待推送内容时不推送
-- 1：前置条件缺失、来源抓取/解析失败、存在 DNS 操作失败、--check 检测到差量、--notify-failure 推送失败
+- 1：前置条件缺失、来源抓取/解析失败、存在 DNS 操作失败、--check 检测到差量
 - 2：--dry-run 与 --check 并传（argparse 用法错误）
 
-正常同步路径上的推送失败不改变退出码，只在 stderr 追加一行「警告: 同步结果推送失败…」；
-只有 --notify-failure 的推送失败才计入退出码 1。
+正常同步路径上的推送失败不改变退出码，只在 stderr 追加一行「警告: 同步结果推送失败…」。
 """
 
 import argparse
@@ -32,28 +31,7 @@ def build_parser():
         action="store_true",
         help="检查模式：存在差量时以 1 退出，无差量以 0 退出，不修改 DNS",
     )
-    parser.add_argument(
-        "--notify-failure",
-        metavar="REASON",
-        default=None,
-        help="只发送一条失败告警推送后退出（供工作流失败分支调用）",
-    )
     return parser
-
-
-def _notify_failure(reason):
-    """发送失败告警；未配置 Token 时跳过并视为成功。
-
-    Args:
-        reason: 失败原因描述
-
-    Returns:
-        int: 退出码
-    """
-    content = notify.failure_content(reason)
-    print(content)
-    result = notify.push_plus(content, title=notify.FAILURE_TITLE)
-    return 0 if result in (True, None) else 1
 
 
 def main(argv=None):
@@ -67,9 +45,6 @@ def main(argv=None):
     """
     args = build_parser().parse_args(argv)
     load_dotenv()
-
-    if args.notify_failure is not None:
-        return _notify_failure(args.notify_failure)
 
     required = {
         "CF_API_TOKEN": config.cf_api_token(),
@@ -91,7 +66,11 @@ def main(argv=None):
         zone_id=config.cf_zone_id(),
     )
 
-    page_text = ips.fetch_ip_source()
+    try:
+        page_text = ips.fetch_ip_source()
+    except ips.IpSourceError as e:
+        print(f"错误: 获取优选 IP 失败: {e}", file=sys.stderr)
+        return 1
     if not page_text:
         print("错误: 无法获取优选 IP", file=sys.stderr)
         return 1

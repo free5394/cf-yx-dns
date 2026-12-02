@@ -90,6 +90,16 @@ class TestPreconditions:
         assert cli.main([]) == 1
         assert "无法获取优选 IP" in capsys.readouterr().err
 
+    def test_fetch_source_error_returns_1_with_one_reason(self, monkeypatch, env, capsys):
+        """抓取失败只报一次：库层抛 IpSourceError，CLI 打印原因后退出，不再叠加第二句。"""
+        monkeypatch.setattr(cli.ips, "fetch_ip_source", _raise_ip_source_error)
+
+        assert cli.main([]) == 1
+
+        err = capsys.readouterr().err
+        assert err.count("获取优选 IP 失败") == 1
+        assert "HTTP 500" in err
+
     def test_parse_failure_returns_1(self, monkeypatch, env, capsys):
         stub_source(monkeypatch, target_ips=())
 
@@ -151,6 +161,10 @@ def _request():
 
 def _raise_sync_error(name, target_ips, store):
     raise cf_records.DnsSyncError("目标 IP 列表为空，拒绝同步")
+
+
+def _raise_ip_source_error():
+    raise cli.ips.IpSourceError("HTTP 500")
 
 
 class TestCompositionRoot:
@@ -362,37 +376,3 @@ class TestRealRun:
 
         assert cli.main([]) == 0
         assert "警告" not in capsys.readouterr().err
-
-
-class TestNotifyFailure:
-    def test_sends_alert_and_returns_0(self, monkeypatch, env):
-        sent = {}
-
-        def fake_push(content, **kwargs):
-            sent.update(content=content, **kwargs)
-            return True
-
-        monkeypatch.setattr(cli.notify, "push_plus", fake_push)
-
-        assert cli.main(["--notify-failure", "抓取优选 IP 失败"]) == 0
-        assert sent["title"] == cli.notify.FAILURE_TITLE
-        assert "抓取优选 IP 失败" in sent["content"]
-        assert NAME in sent["content"]
-
-    def test_without_token_still_returns_0(self, monkeypatch, env):
-        monkeypatch.delenv("PUSHPLUS_TOKEN")
-        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: None)
-
-        assert cli.main(["--notify-failure", "boom"]) == 0
-
-    def test_push_failure_returns_1(self, monkeypatch, env):
-        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: False)
-
-        assert cli.main(["--notify-failure", "boom"]) == 1
-
-    def test_does_not_require_cf_env(self, monkeypatch):
-        for name in ("CF_API_TOKEN", "CF_ZONE_ID", "CF_DNS_NAME"):
-            monkeypatch.delenv(name, raising=False)
-        monkeypatch.setattr(cli.notify, "push_plus", lambda content, **kwargs: True)
-
-        assert cli.main(["--notify-failure", "boom"]) == 0

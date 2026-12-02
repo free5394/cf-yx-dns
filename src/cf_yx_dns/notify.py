@@ -13,7 +13,6 @@ from . import config
 
 PUSHPLUS_URL = "https://www.pushplus.plus/send"
 SUCCESS_TITLE = "IP优选DNSCF推送"
-FAILURE_TITLE = "cf-yx-dns DNS 更新失败"
 
 
 # 解析失败的哨兵：response.json() 解析 null 时同样返回 None，用 None 兼作"解析失败"
@@ -76,25 +75,3 @@ def push_plus(content, *, title=SUCCESS_TITLE):
 
     print("消息推送成功")
     return True
-
-
-def failure_content(reason):
-    """构造失败告警正文。
-
-    告警正文由脚本侧生成，工作流只负责在失败分支调用脚本，避免同一条推送逻辑
-    在 YAML 与 Python 里各写一份、标题与模板逐渐漂移。
-
-    Args:
-        reason: 失败原因描述
-
-    Returns:
-        str: markdown 正文
-    """
-    lines = [
-        "## DNS 更新任务失败",
-        "",
-        f"- 记录名: {config.cf_dns_name() or '(未设置 CF_DNS_NAME)'}",
-        f"- Zone: {config.cf_zone_id() or '(未设置 CF_ZONE_ID)'}",
-        f"- 原因: {reason}",
-    ]
-    return "\n".join(lines)

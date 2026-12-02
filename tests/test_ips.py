@@ -53,7 +53,8 @@ class TestFetchIpSource:
         sleeps = []
         monkeypatch.setattr(ips.httpx, "get", lambda url, timeout, follow_redirects: FakeResponse(status_code=500))
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
-        assert ips.fetch_ip_source() is None
+        with pytest.raises(ips.IpSourceError, match="HTTP 500"):
+            ips.fetch_ip_source()
         assert sleeps == [1, 2, 4, 8]
 
     def test_succeeds_after_retry(self, monkeypatch):
@@ -62,13 +63,14 @@ class TestFetchIpSource:
         monkeypatch.setattr(ips.time, "sleep", lambda seconds: None)
         assert ips.fetch_ip_source() == "<html>ok</html>"
 
-    def test_returns_none_when_all_attempts_raise(self, monkeypatch):
+    def test_raises_after_all_attempts_raise(self, monkeypatch):
         def boom(url, timeout, follow_redirects):
             raise httpx.ConnectError("boom")
 
         monkeypatch.setattr(ips.httpx, "get", boom)
         monkeypatch.setattr(ips.time, "sleep", lambda seconds: None)
-        assert ips.fetch_ip_source(max_retries=3) is None
+        with pytest.raises(ips.IpSourceError, match="boom"):
+            ips.fetch_ip_source(max_retries=3)
 
     def test_programming_error_is_not_retried(self, monkeypatch):
         """非网络异常直接抛出，不重试也不退避：编程错误不该被伪装成「网络不通」。"""
@@ -99,8 +101,8 @@ class TestFetchIpSource:
             ips.fetch_ip_source(max_retries=5)
         assert len(reads) == 1
 
-    def test_invalid_source_url_reports_once_without_retry(self, monkeypatch, capsys):
-        """URL 配置非法属配置错误：不重试、不抛 traceback（堆栈回溯），返回 None 交回 CLI。
+    def test_invalid_source_url_raises_without_retry(self, monkeypatch):
+        """URL 配置非法属配置错误：不重试，抛出带中文原因的 IpSourceError 交回 CLI。
 
         文案写「请求 URL 或代理配置无效」而不是独占归因于 ``CF_YX_URL``：``httpx`` 默认
         ``trust_env=True``，非法的 ``HTTP_PROXY`` 同样在构造客户端时抛 ``InvalidURL``。
@@ -115,10 +117,10 @@ class TestFetchIpSource:
         monkeypatch.setattr(ips.config, "cf_yx_url", lambda: "http://example.com:abc/ipTop.html")
         monkeypatch.setattr(ips.httpx, "get", boom)
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
-        assert ips.fetch_ip_source(max_retries=5) is None
+        with pytest.raises(ips.IpSourceError, match="请求 URL 或代理配置无效"):
+            ips.fetch_ip_source(max_retries=5)
         assert len(calls) == 1
         assert sleeps == []
-        assert "请求 URL 或代理配置无效" in capsys.readouterr().out
 
     def test_follows_redirects(self, monkeypatch):
         """301/302 是 CDN 边缘与 http→https 升级的常态：请求带 follow_redirects，3xx 之后仍能拿到页面。"""
@@ -139,8 +141,8 @@ class TestFetchIpSource:
         assert seen and all(seen)
 
     @pytest.mark.parametrize("status_code", [408, 429])
-    def test_transient_client_error_retries(self, monkeypatch, capsys, status_code):
-        """408/429 是瞬时状态：应重试，而不是按永久 4xx 立即返回。"""
+    def test_transient_client_error_retries(self, monkeypatch, status_code):
+        """408/429 是瞬时状态：应重试，而不是按永久 4xx 立即抛出。"""
         responses = [FakeResponse(status_code=status_code), FakeResponse("<html>ok</html>")]
         calls = []
         sleeps = []
@@ -155,11 +157,10 @@ class TestFetchIpSource:
         assert ips.fetch_ip_source(max_retries=3) == "<html>ok</html>"
         assert len(calls) == 2
         assert sleeps == [1]
-        assert f"HTTP {status_code}" in capsys.readouterr().out
 
     @pytest.mark.parametrize("status_code", [400, 403, 404])
-    def test_client_error_fails_fast_without_retry(self, monkeypatch, capsys, status_code):
-        """4xx 是永久性客户端错误：只请求一次、不退避，直接返回 None 交回 CLI。"""
+    def test_client_error_fails_fast_without_retry(self, monkeypatch, status_code):
+        """4xx 是永久性客户端错误：只请求一次、不退避，抛出 IpSourceError 交回 CLI。"""
         sleeps = []
         calls = []
 
@@ -169,10 +170,10 @@ class TestFetchIpSource:
 
         monkeypatch.setattr(ips.httpx, "get", fake_get)
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
-        assert ips.fetch_ip_source(max_retries=5) is None
+        with pytest.raises(ips.IpSourceError, match=f"HTTP {status_code}"):
+            ips.fetch_ip_source(max_retries=5)
         assert len(calls) == 1
         assert sleeps == []
-        assert f"HTTP {status_code}" in capsys.readouterr().out
 
     def test_server_error_still_retries(self, monkeypatch):
         """5xx 可能是瞬时故障，保持指数退避重试。"""
@@ -185,21 +186,23 @@ class TestFetchIpSource:
 
         monkeypatch.setattr(ips.httpx, "get", fake_get)
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
-        assert ips.fetch_ip_source(max_retries=3) is None
+        with pytest.raises(ips.IpSourceError, match="HTTP 502"):
+            ips.fetch_ip_source(max_retries=3)
         assert len(calls) == 3
         assert sleeps == [1, 2]
 
     @pytest.mark.parametrize("max_retries", [0, -1])
-    def test_invalid_max_retries_reports_without_request(self, monkeypatch, capsys, max_retries):
+    def test_invalid_max_retries_raises_without_request(self, monkeypatch, max_retries):
         """max_retries < 1 是调用方参数错误：不请求、不 sleep，并说明原因而不是伪装成网络失败。"""
         calls = []
         sleeps = []
         monkeypatch.setattr(ips.httpx, "get", lambda *args, **kwargs: calls.append(args) or FakeResponse("x"))
         monkeypatch.setattr(ips.time, "sleep", sleeps.append)
-        assert ips.fetch_ip_source(max_retries=max_retries) is None
+        with pytest.raises(ips.IpSourceError, match="max_retries 无效"):
+            ips.fetch_ip_source(max_retries=max_retries)
         assert calls == []
         assert sleeps == []
-        assert "max_retries 无效" in capsys.readouterr().out
+
 
 
 class TestCanonicalize:

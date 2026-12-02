@@ -138,21 +138,3 @@ class TestPushPlus:
         assert notify.push_plus("正文", title="自定义标题") is True
         assert seen["token"] == "from-config"
         assert seen["title"] == "自定义标题"
-
-
-class TestFailureContent:
-    def test_includes_name_zone_and_reason(self):
-        content = notify.failure_content("抓取优选 IP 失败")
-
-        assert "抓取优选 IP 失败" in content
-        assert "dns.example.com" in content
-        assert "zone-id" in content
-
-    def test_marks_missing_configuration(self, monkeypatch):
-        monkeypatch.delenv("CF_DNS_NAME")
-        monkeypatch.delenv("CF_ZONE_ID")
-
-        content = notify.failure_content("boom")
-
-        assert "(未设置 CF_DNS_NAME)" in content
-        assert "(未设置 CF_ZONE_ID)" in content

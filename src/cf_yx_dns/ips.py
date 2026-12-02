@@ -29,6 +29,14 @@ RECORD_TYPE_IPV4 = "A"
 RECORD_TYPE_IPV6 = "AAAA"
 
 
+class IpSourceError(RuntimeError):
+    """优选 IP 来源抓取失败。
+
+    库层只负责判定失败并携带原因，不打印错误：错误文案归 CLI 统一输出一次，避免同一原因
+    被库和入口各报一遍。
+    """
+
+
 def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
     """抓取优选 IP 来源页面。
 
@@ -38,16 +46,14 @@ def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
     重试只针对**可能自愈**的失败——``httpx.HTTPError``（连接失败、超时、代理错误等）、5xx
     与 408/429。408（请求超时）与 429（限流）是瞬时状态，按指数退避（1s/2s/4s/8s）重试，
     最后一次失败后不再等待。其余 4xx 是永久性客户端错误（404/403 之类，重试同一个地址不会
-    变好），打印一次错误后立即返回 None，不进退避。
+    变好），立即抛出 ``IpSourceError``，不进退避。
 
-    ``max_retries < 1`` 是调用方参数错误：不请求、不退避，直接说明原因并返回 None，
-    避免被 CLI 误报成「无法获取优选 IP」。
+    ``max_retries < 1`` 是调用方参数错误：不请求、不退避，直接抛出 ``IpSourceError``。
 
     来源地址或代理配置非法（``httpx.InvalidURL``）属于**配置错误**：重试同一个坏地址不会
-    变好，所以直接打印中文错误并返回 None，交给 CLI 沿用既有的「获取失败」路径报错退出——
-    既不静默吞掉，也不以 traceback（堆栈回溯）形式甩给用户。注意 ``InvalidURL`` 不只有
-    ``CF_YX_URL`` 会触发：``httpx`` 默认 ``trust_env=True``，非法的 ``HTTP_PROXY`` 同样在
-    构造客户端时抛它，所以文案写「请求 URL 或代理配置」，不独家归因到来源地址。
+    变好，直接抛出 ``IpSourceError``。注意 ``InvalidURL`` 不只有 ``CF_YX_URL`` 会触发：
+    ``httpx`` 默认 ``trust_env=True``，非法的 ``HTTP_PROXY`` 同样在构造客户端时抛它，所以
+    文案写「请求 URL 或代理配置」，不独家归因到来源地址。
 
     **其余异常不重试、直接抛出**：重试只对「再试一次可能就好了」的情况有意义，编程错误
     （参数拼错、返回值用错之类）重试五次只会拖慢十几秒，再把它伪装成「网络不通」，最后
@@ -58,30 +64,31 @@ def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
         max_retries: 最大尝试次数
 
     Returns:
-        str | None: 页面文本，全部失败返回 None
+        str: 页面文本
+
+    Raises:
+        IpSourceError: 参数非法、来源地址/代理配置非法、客户端错误，或重试耗尽
     """
     if max_retries < 1:
-        print(f"获取优选 IP 失败: max_retries 无效（{max_retries}），至少需要 1 次尝试")
-        return None
+        raise IpSourceError(f"max_retries 无效（{max_retries}），至少需要 1 次尝试")
 
     url = config.cf_yx_url()
+    last_error = None
     for attempt in range(max_retries):
         try:
             response = httpx.get(url, timeout=timeout, follow_redirects=True)
             if response.status_code == 200:
                 return response.text
             if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
-                print(f"获取优选 IP 失败: HTTP {response.status_code}（客户端错误，不重试）")
-                return None
-            print(f"获取优选 IP 失败 (尝试 {attempt + 1}/{max_retries}): HTTP {response.status_code}")
+                raise IpSourceError(f"HTTP {response.status_code}（客户端错误，不重试）")
+            last_error = f"HTTP {response.status_code}"
         except httpx.InvalidURL as e:
-            print(f"获取优选 IP 失败: 请求 URL 或代理配置无效（CF_YX_URL / HTTP_PROXY）: {e}")
-            return None
+            raise IpSourceError(f"请求 URL 或代理配置无效（CF_YX_URL / HTTP_PROXY）: {e}") from e
         except httpx.HTTPError as e:
-            print(f"获取优选 IP 失败 (尝试 {attempt + 1}/{max_retries}): {e}")
+            last_error = str(e)
         if attempt < max_retries - 1:
             time.sleep(2**attempt)
-    return None
+    raise IpSourceError(f"重试 {max_retries} 次后仍失败: {last_error}")
 
 
 def parse_ip(text):
