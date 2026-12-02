@@ -25,89 +25,92 @@ STASH_SHA=""
 # 恢复自己那条 stash：仓库里可能本来就有别人的 stash，期间也可能新增，
 # 所以先按 SHA 找到对应的 stash@{i} 再 pop，不认 stash@{0} 的位置。
 pop_own_stash() {
-  local i=0 sha
-  while [ "$i" -lt "${STASH_DEPTH:-32}" ]; do
-    sha=$(git rev-parse --verify --quiet "stash@{$i}" || true)
-    [ -z "$sha" ] && return 1
-    if [ "$sha" = "${STASH_SHA}" ]; then
-      git stash pop --quiet "stash@{$i}" || return 1
-      STASH_SHA=""
-      return 0
-    fi
-    i=$((i + 1))
-  done
-  return 1
+	local i=0 sha
+	while [ "$i" -lt "${STASH_DEPTH:-32}" ]; do
+		sha=$(git rev-parse --verify --quiet "stash@{$i}" || true)
+		[ -z "$sha" ] && return 1
+		if [ "$sha" = "${STASH_SHA}" ]; then
+			git stash pop --quiet "stash@{$i}" || return 1
+			STASH_SHA=""
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 1
 }
 
 # 检查结束（通过、失败、被中断）都把未暂存改动放回工作树。
 restore_worktree() {
-  local status=$?
-  set +e
-  if [ -n "${STASH_SHA}" ]; then
-    if ! pop_own_stash; then
-      echo "错误: 未能自动恢复未暂存改动（git stash pop 失败）。" >&2
-      echo "      改动仍在 stash 里（${STASH_SHA}），请用 git stash list 查看后手动恢复。" >&2
-      status=1
-    fi
-  fi
-  exit "$status"
+	local status=$?
+	set +e
+	if [ -n "${STASH_SHA}" ]; then
+		if ! pop_own_stash; then
+			echo "错误: 未能自动恢复未暂存改动（git stash pop 失败）。" >&2
+			echo "      改动仍在 stash 里（${STASH_SHA}），请用 git stash list 查看后手动恢复。" >&2
+			status=1
+		fi
+	fi
+	exit "$status"
 }
 trap restore_worktree EXIT
 
 run() {
-  # 优先用项目虚拟环境：沙箱里 uv 可能建不了自己的缓存（os error 5），
-  # 见 ~/.dsh/docs/windows-shell.md。
-  if [ -x .venv/Scripts/python.exe ]; then
-    .venv/Scripts/python.exe -m "$@"
-  elif [ -x .venv/bin/python ]; then
-    .venv/bin/python -m "$@"
-  elif command -v uv >/dev/null 2>&1; then
-    uv run "$@"
-  else
-    echo "错误: 未找到 .venv 或 uv，无法运行 $*。" >&2
-    echo "      请先执行 uv sync --locked --dev 创建虚拟环境，见 README「开发环境」。" >&2
-    exit 1
-  fi
+	# 优先用项目虚拟环境：沙箱里 uv 可能建不了自己的缓存（os error 5），
+	# 见 ~/.dsh/docs/windows-shell.md。
+	if [ -x .venv/Scripts/python.exe ]; then
+		.venv/Scripts/python.exe -m "$@"
+	elif [ -x .venv/bin/python ]; then
+		.venv/bin/python -m "$@"
+	elif command -v uv >/dev/null 2>&1; then
+		uv run "$@"
+	else
+		echo "错误: 未找到 .venv 或 uv，无法运行 $*。" >&2
+		echo "      请先执行 uv sync --locked --dev 创建虚拟环境，见 README「开发环境」。" >&2
+		exit 1
+	fi
 }
 
 # 需要隔离时把未暂存改动挪进 stash，让工作树等于 index。
 isolate_index() {
-  local staged unstaged overlap default_index current_index
-  # Git 在普通提交时也会把 GIT_INDEX_FILE 指向 .git/index；只有它偏离默认 index
-  # （git commit -a/-o 的临时 index）时才退回工作树检查。取默认 index 时必须先清掉
-  # GIT_INDEX_FILE——git rev-parse --git-path index 会直接回显这个环境变量。
-  default_index=$(unset GIT_INDEX_FILE; git rev-parse --git-path index)
-  current_index=${GIT_INDEX_FILE:-$default_index}
-  if [ -n "${GIT_INDEX_FILE:-}" ] && [ "$(realpath "$current_index" 2>/dev/null || printf '%s' "$current_index")" != "$(realpath "$default_index" 2>/dev/null || printf '%s' "$default_index")" ]; then
-    echo "提示: 使用临时 index 的提交（git commit -a/-o），按工作树内容检查。" >&2
-    return 0
-  fi
-  if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
-    echo "提示: 还没有 HEAD（首次提交），按工作树内容检查。" >&2
-    return 0
-  fi
-  if git diff --cached --quiet; then
-    echo "提示: 没有暂存内容，按工作树内容检查。" >&2
-    return 0
-  fi
-  staged=$(git diff --cached --name-only --diff-filter=ACMRD | sort)
-  unstaged=$(git diff --name-only | sort)
-  overlap=$(comm -12 <(printf '%s\n' "$staged") <(printf '%s\n' "$unstaged") | grep -v '^$' || true)
-  if [ -n "$overlap" ]; then
-    echo "提示: 下列文件同时有暂存与未暂存改动，无法安全隔离，本次按工作树内容检查：" >&2
-    printf '      %s\n' "$overlap" >&2
-    return 0
-  fi
-  local stash_before stash_after
-  stash_before=$(git rev-parse --verify --quiet refs/stash || true)
-  if ! git stash push --quiet --keep-index --include-untracked -m "$STASH_MSG" >/dev/null 2>&1; then
-    echo "错误: 无法暂存未暂存改动（git stash push 失败），已中止检查。" >&2
-    exit 1
-  fi
-  stash_after=$(git rev-parse --verify --quiet refs/stash || true)
-  if [ -n "$stash_after" ] && [ "$stash_after" != "$stash_before" ]; then
-    STASH_SHA="$stash_after"
-  fi
+	local staged unstaged overlap default_index current_index
+	# Git 在普通提交时也会把 GIT_INDEX_FILE 指向 .git/index；只有它偏离默认 index
+	# （git commit -a/-o 的临时 index）时才退回工作树检查。取默认 index 时必须先清掉
+	# GIT_INDEX_FILE——git rev-parse --git-path index 会直接回显这个环境变量。
+	default_index=$(
+		unset GIT_INDEX_FILE
+		git rev-parse --git-path index
+	)
+	current_index=${GIT_INDEX_FILE:-$default_index}
+	if [ -n "${GIT_INDEX_FILE:-}" ] && [ "$(realpath "$current_index" 2>/dev/null || printf '%s' "$current_index")" != "$(realpath "$default_index" 2>/dev/null || printf '%s' "$default_index")" ]; then
+		echo "提示: 使用临时 index 的提交（git commit -a/-o），按工作树内容检查。" >&2
+		return 0
+	fi
+	if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+		echo "提示: 还没有 HEAD（首次提交），按工作树内容检查。" >&2
+		return 0
+	fi
+	if git diff --cached --quiet; then
+		echo "提示: 没有暂存内容，按工作树内容检查。" >&2
+		return 0
+	fi
+	staged=$(git diff --cached --name-only --diff-filter=ACMRD | sort)
+	unstaged=$(git diff --name-only | sort)
+	overlap=$(comm -12 <(printf '%s\n' "$staged") <(printf '%s\n' "$unstaged") | grep -v '^$' || true)
+	if [ -n "$overlap" ]; then
+		echo "提示: 下列文件同时有暂存与未暂存改动，无法安全隔离，本次按工作树内容检查：" >&2
+		printf '      %s\n' "$overlap" >&2
+		return 0
+	fi
+	local stash_before stash_after
+	stash_before=$(git rev-parse --verify --quiet refs/stash || true)
+	if ! git stash push --quiet --keep-index --include-untracked -m "$STASH_MSG" >/dev/null 2>&1; then
+		echo "错误: 无法暂存未暂存改动（git stash push 失败），已中止检查。" >&2
+		exit 1
+	fi
+	stash_after=$(git rev-parse --verify --quiet refs/stash || true)
+	if [ -n "$stash_after" ] && [ "$stash_after" != "$stash_before" ]; then
+		STASH_SHA="$stash_after"
+	fi
 }
 
 isolate_index
@@ -118,11 +121,11 @@ run ruff check .
 # 参数只认 -no-color -oneline（-color=never 会被拒：invalid boolean）。
 # 只有本次提交确实改了 workflow 才提 actionlint 缺失，避免无关噪音。
 if git diff --cached --name-only --diff-filter=ACMR | grep -q '^\.github/workflows/'; then
-  if command -v actionlint >/dev/null 2>&1; then
-    actionlint -no-color -oneline
-  else
-    echo "提示: 未安装 actionlint，跳过工作流检查（CI 仍会拦）。本次提交改了 .github/workflows/，请先安装，见 README「开发环境」。"
-  fi
+	if command -v actionlint >/dev/null 2>&1; then
+		actionlint -no-color -oneline
+	else
+		echo "提示: 未安装 actionlint，跳过工作流检查（CI 仍会拦）。本次提交改了 .github/workflows/，请先安装，见 README「开发环境」。"
+	fi
 fi
 
 run pytest
