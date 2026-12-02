@@ -40,7 +40,7 @@ cf-yx-dns 是一个用于自动获取 Cloudflare 优选 IP 并更新 DNS 记录�
 │   ├── cf_yx_dns/          # 实现包
 │   │   ├── __init__.py     # 包标识
 │   │   ├── __main__.py     # python -m cf_yx_dns 入口
-│   │   ├── cli.py          # 命令行入口（--dry-run / --check / --notify-failure）
+│   │   ├── cli.py          # 命令行入口（--dry-run / --check）
 │   │   ├── config.py       # 环境变量读取
 │   │   ├── ips.py          # 优选 IP 抓取、提取与校验
 │   │   ├── cf_records.py   # DNS 记录差量同步
@@ -250,9 +250,9 @@ uv run cf-yx-dns --check
 
 在 Actions 里不会。`dns_cf_push` 这个工作流的定时与手动触发共用同一个 `concurrency` group（`group` 是固定字符串，与触发方式无关），正在跑的那轮不会被取消，手动触发会排队等待；作业有 15 分钟超时兜底，避免挂住的运行长期占住队列。**这个互斥只覆盖本工作流的这两类触发**，别的 workflow 不在其内。
 
-注意超时的语义是强制取消而不是失败：被超时取消时，工作流里 `if: failure()` 的推送告警不保证发出，只能从 Actions 的红色运行记录里发现。这一点在 [`docs/adr/0003-concurrency-boundary.md`](docs/adr/0003-concurrency-boundary.md) 里记为已知残留风险。
+注意超时的语义是强制取消而不是失败：被超时取消时，独立失败告警 job（`notify_failure`）只匹配 build 失败，不保证发出，只能从 Actions 的红色运行记录里发现。这一点在 [`docs/adr/0003-concurrency-boundary.md`](docs/adr/0003-concurrency-boundary.md) 里记为已知残留风险。
 
-**本地直接运行不受这条约束。** 本地进程和 Actions 任务之间没有互斥，两轮会各读一次记录快照，重叠时可能重复创建同一条记录——而差量同步只删除「内容不在目标集合里」的记录，所以重复的同名同内容记录不会被后续运行清理，需要手工删除。要在本地调试就先停掉定时任务。细节见 [`docs/adr/0003-concurrency-boundary.md`](docs/adr/0003-concurrency-boundary.md)。
+**本地直接运行不受这条约束。** 本地进程和 Actions 任务之间没有互斥，两轮会各读一次记录快照，重叠时第二轮的新增可能撞上 Cloudflare 的重复记录错误（81058）；代码把它当幂等成功处理，目标状态仍会达成。要在本地调试就先停掉定时任务。细节见 [`docs/adr/0003-concurrency-boundary.md`](docs/adr/0003-concurrency-boundary.md)。
 
 ## 贡献指南
 
@@ -276,6 +276,8 @@ uv run pytest
 ```bash
 git config core.hooksPath .githooks
 ```
+
+CI（`.github/workflows/ci.yml`）在 `main` 与 `dev` 的 push / pull_request 上跑同一组检查：ruff、`bash -n .githooks/pre-commit`、actionlint（只在 3.12 跑一次）与 pytest 矩阵。`docs/dev/` 是本地工作目录（评审报告等），已在 `.gitignore` 中忽略，不会入库。
 
 改了 `.github/workflows/` 时另需跑一遍 [actionlint](https://github.com/rhysd/actionlint)（CI 的「工作流检查」步骤用它，本地钩子装了就直接跑，没装只提示）：
 
