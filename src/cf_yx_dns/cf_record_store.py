@@ -10,8 +10,8 @@
   Token 的读取和客户端缓存。
 
 要断言同步行为（差量、先增后删、单条失败不中断），在 seam 上注入替身；要断言 SDK 的属性
-路径与参数形状，写进 ``tests/test_cf_records.py`` 里那条跨真实 seam 的测试（真实 SDK + 模拟
-HTTP 传输）—— 它是仓库里唯一一条这样的测试，SDK 变化时也只有它会红。
+路径与参数形状，写进 ``tests/test_cf_records.py`` 里跨真实 seam 的一组测试（集中在
+``TestCloudflareRecordStore`` 等，真实 SDK + 模拟 HTTP 传输）—— SDK 变化时这组测试会红。
 """
 
 import time
@@ -37,16 +37,35 @@ DEFAULT_TTL = 300
 DUPLICATE_RECORD_CODES = frozenset({81058})
 
 
-# 「记录不存在」的错误码：81044（DNS 记录查不到）。404 状态码本身已是充分判据，
-# 这里额外认错误码，是为了覆盖 API 用 4xx 其它状态返回同一语义的情况。
-RECORD_NOT_FOUND_CODES = frozenset({81044})
+def _error_codes(error):
+    """取出 Cloudflare 响应体里的错误码。
+
+    SDK 5.1.0 的 ``str(error)`` 只有 message 文本，异常对象也没有 ``.code`` 属性，错误码只能
+    从 ``error.body["errors"][*]["code"]`` 读；文案随 API 版本变，不能作为判据。
+
+    Args:
+        error: 记录存储的写操作抛出的异常
+
+    Returns:
+        tuple: 响应体里能读到的错误码；不是 ``APIStatusError``、响应体不是 dict 或
+            ``errors`` 不是 list 时返回空 tuple
+    """
+    if not isinstance(error, APIStatusError):
+        return ()
+    body = error.body
+    if not isinstance(body, dict):
+        return ()
+    errors = body.get("errors")
+    if not isinstance(errors, list):
+        return ()
+    return tuple(item.get("code") for item in errors if isinstance(item, dict))
 
 
 def _is_record_not_found(error):
     """判断异常是否为「记录不存在」。
 
-    404 状态码直接判定；其余状态码再读响应体里的错误码。不匹配文案：文案随 API 版本变，
-    而 404 与错误码是稳定契约。
+    只认 404：这是 API 的稳定契约。不按错误码 81044 判断——该码没有实测依据，把未验证的
+    码写进判据会让删除失败被误当成功。
 
     Args:
         error: 记录存储的写操作抛出的异常
@@ -54,25 +73,11 @@ def _is_record_not_found(error):
     Returns:
         bool: 记录已不存在时为 True
     """
-    if not isinstance(error, APIStatusError):
-        return False
-    if error.status_code == 404:
-        return True
-    body = error.body
-    if not isinstance(body, dict):
-        return False
-    errors = body.get("errors")
-    if not isinstance(errors, list):
-        return False
-    return any(isinstance(item, dict) and item.get("code") in RECORD_NOT_FOUND_CODES for item in errors)
+    return isinstance(error, APIStatusError) and error.status_code == 404
 
 
 def _duplicate_record_code(error):
     """取出「记录已存在」类的错误码；不是这类错误返回 None。
-
-    错误码只存在于响应体里：SDK 5.1.0 的 ``str(error)`` 只有 message 文本，异常对象也没有
-    ``.code`` 属性，所以判据必须读 ``error.body["errors"][*]["code"]``，不能匹配文案（文案随
-    API 版本变，实测文案与 certbot 注释里的措辞就不一致）。
 
     遍历全部 ``errors`` 而不是只看第 0 条：一次响应理论上可以带多条错误，任一条命中判据即可。
 
@@ -82,17 +87,9 @@ def _duplicate_record_code(error):
     Returns:
         int | None: 81058，或 None（不是这类错误）
     """
-    if not isinstance(error, APIStatusError):
-        return None
-    body = error.body
-    if not isinstance(body, dict):
-        return None
-    errors = body.get("errors")
-    if not isinstance(errors, list):
-        return None
-    for item in errors:
-        if isinstance(item, dict) and item.get("code") in DUPLICATE_RECORD_CODES:
-            return item["code"]
+    for code in _error_codes(error):
+        if code in DUPLICATE_RECORD_CODES:
+            return code
     return None
 
 
@@ -198,7 +195,7 @@ class CloudflareRecordStore:
             None: 成功即返回，失败抛异常
 
         Raises:
-            RecordNotFound: 记录已不存在（404 / 81044）—— 删除意图已达成，由同步层按成功处理
+            RecordNotFound: 记录已不存在（404）—— 删除意图已达成，由同步层按成功处理
             cloudflare.APIError: 其余 Cloudflare 接口报错
         """
         try:

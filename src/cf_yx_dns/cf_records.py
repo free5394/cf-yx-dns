@@ -96,6 +96,41 @@ class SyncPlan:
         return not self.to_create and not self.to_delete
 
 
+def _validate_record_name(name):
+    """校验 DNS 记录名，返回原值。
+
+    只做同步层必须自己保证的结构校验：SDK 对 name 的校验要发一次请求才会报错，而且
+    新增阶段逐条处理 IP 时，错误容易被误读成 IP 问题。这里先拒掉空名、首尾空白、过长
+    名称与空 label，不猜允许字符集（记录名可能含 ``*``、``_`` 等合法字符）。末尾的根点
+    （``example.com.``）是合法的绝对名，校验 label 时先去掉，返回值保持原样。
+
+    Args:
+        name: DNS 记录名
+
+    Returns:
+        str: 原记录名（未做改写）
+
+    Raises:
+        DnsSyncError: 记录名不是非空字符串、首尾有空白、总长超过 253、label 为空或超过 63，
+            或含空白/控制字符
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise DnsSyncError(f"记录名非法: {name!r}")
+    if name != name.strip():
+        raise DnsSyncError(f"记录名非法（首尾含空白）: {name!r}")
+    bare = name[:-1] if name.endswith(".") else name
+    if len(bare) > 253:
+        raise DnsSyncError(f"记录名非法（长度超过 253）: {name!r}")
+    for label in bare.split("."):
+        if not label:
+            raise DnsSyncError(f"记录名非法（存在空 label）: {name!r}")
+        if len(label) > 63:
+            raise DnsSyncError(f"记录名非法（label 超过 63）: {name!r}")
+        if any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in label):
+            raise DnsSyncError(f"记录名非法（含空白或控制字符）: {name!r}")
+    return name
+
+
 def _canonical_create_target(name, ip):
     """把一条待新增的 IP 校验并规范化成记录存储要写入的字段。
 
@@ -109,10 +144,9 @@ def _canonical_create_target(name, ip):
         tuple[str, str]: (记录类型, 规范化 IP)
 
     Raises:
-        DnsSyncError: 记录名为空，或 IP 非法
+        DnsSyncError: 记录名非法，或 IP 非法
     """
-    if not name:
-        raise DnsSyncError(f"记录名非法: {name!r}")
+    _validate_record_name(name)
     addr = ips.parse_ip(ip)
     if addr is None:
         raise DnsSyncError(f"IP 非法: {ip!r}")
@@ -207,9 +241,10 @@ def plan_sync(name, target_ips, store):
         SyncPlan: 差量计划
 
     Raises:
-        DnsSyncError: 目标 IP 列表为空 —— 此时拒绝同步，绝不执行删除，
+        DnsSyncError: 记录名非法，或目标 IP 列表为空 —— 空列表时拒绝同步，绝不执行删除，
             避免上游解析异常把该记录名的解析清空
     """
+    name = _validate_record_name(name)
     if not target_ips:
         raise DnsSyncError("目标 IP 列表为空，拒绝同步（不执行任何新增或删除）")
 
@@ -258,6 +293,55 @@ def _has_identical_record(store, name, record_type, content, proxied):
     return any((record.type, _content_key(record.content), record.proxied) == target for record in records)
 
 
+@dataclass
+class _ApplyState:
+    """``apply_sync`` 两个阶段共享的收集状态。"""
+
+    messages: list[str] = field(default_factory=list)
+    create_failed: bool = False
+
+
+def _execute_creates(name, plan, store, state):
+    """执行新增阶段，把消息与失败标记写进 ``state``。"""
+    for ip in plan.to_create:
+        try:
+            record_type, content = _canonical_create_target(name, ip)
+        except Exception as e:
+            state.messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
+            state.create_failed = True
+            continue
+        proxied = plan.proxied_by_type.get(record_type, False)
+        try:
+            store.create_record(name, record_type, content, proxied=proxied)
+        except RecordAlreadyExists as error:
+            if not _has_identical_record(store, name, record_type, content, proxied):
+                state.messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {error}")
+                state.create_failed = True
+                continue
+            state.messages.append(f"ip:{content} 已存在 {name}（Cloudflare {error.code}），视为成功")
+            continue
+        except Exception as e:
+            state.messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
+            state.create_failed = True
+            continue
+        state.messages.append(f"ip:{content} 解析 {name} 成功")
+
+
+def _execute_deletes(plan, store, state):
+    """执行删除阶段，把消息写进 ``state``。"""
+    for record in plan.to_delete:
+        try:
+            store.delete_record(record.id)
+        except RecordNotFound:
+            # 记录已经不在了：删除的意图已达成，按成功记账（重叠运行、人工删过都会到这里）
+            state.messages.append(f"ip:{record.content} 删除旧记录成功（记录已不存在）")
+            continue
+        except Exception as e:
+            state.messages.append(f"{FAILURE_PREFIX}ip:{record.content} 删除旧记录失败 - {e}")
+            continue
+        state.messages.append(f"ip:{record.content} 删除旧记录成功")
+
+
 def apply_sync(name, plan, store):
     """按计划执行同步：先新增缺失记录，再删除多余旧记录。
 
@@ -289,49 +373,15 @@ def apply_sync(name, plan, store):
         list[str]: 最终消息列表（成功与失败按发生顺序混排，失败自带前缀；
             跳过删除时追加一条「跳过: …」说明）
     """
-    messages = []
-    create_failed = False
+    state = _ApplyState()
+    _execute_creates(name, plan, store, state)
 
-    for ip in plan.to_create:
-        try:
-            record_type, content = _canonical_create_target(name, ip)
-        except Exception as e:
-            messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
-            create_failed = True
-            continue
-        proxied = plan.proxied_by_type.get(record_type, False)
-        try:
-            store.create_record(name, record_type, content, proxied=proxied)
-        except RecordAlreadyExists as error:
-            if not _has_identical_record(store, name, record_type, content, proxied):
-                messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {error}")
-                create_failed = True
-                continue
-            messages.append(f"ip:{content} 已存在 {name}（Cloudflare {error.code}），视为成功")
-            continue
-        except Exception as e:
-            messages.append(f"{FAILURE_PREFIX}ip:{ip} 新增 {name} 失败 - {e}")
-            create_failed = True
-            continue
-        messages.append(f"ip:{content} 解析 {name} 成功")
-
-    if create_failed and plan.to_delete:
-        messages.append(
+    if state.create_failed and plan.to_delete:
+        state.messages.append(
             f"跳过: 新增阶段存在失败，本次不删除 {len(plan.to_delete)} 条旧记录"
             "（保持现有解析，待下次执行收敛）"
         )
-        return messages
+        return state.messages
 
-    for record in plan.to_delete:
-        try:
-            store.delete_record(record.id)
-        except RecordNotFound:
-            # 记录已经不在了：删除的意图已达成，按成功记账（重叠运行、人工删过都会到这里）
-            messages.append(f"ip:{record.content} 删除旧记录成功（记录已不存在）")
-            continue
-        except Exception as e:
-            messages.append(f"{FAILURE_PREFIX}ip:{record.content} 删除旧记录失败 - {e}")
-            continue
-        messages.append(f"ip:{record.content} 删除旧记录成功")
-
-    return messages
+    _execute_deletes(plan, store, state)
+    return state.messages

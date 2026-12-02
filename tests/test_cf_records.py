@@ -5,8 +5,9 @@
 - ``cf_records`` 的测试只注入**记录存储替身**（``FakeRecordStore``）：替身只用业务语言实现
   三个操作（列出记录名下的管辖记录、新建一条、删除一条），不认识 SDK、Zone、Token，
   因此断言里不出现 ``zone_id`` 这类 SDK 参数名，也不复刻 SDK 的属性路径。
-- ``cf_record_store`` 只有一条测试跨真实 seam：真实 Cloudflare SDK + 模拟 HTTP 传输。
-  分页要覆盖 A/AAAA 两类，新建记录只断言参数形状（zone_id、name/type/content、ttl、comment）。
+- ``cf_record_store`` 的测试跨真实 seam（集中在 ``TestCloudflareRecordStore`` 等）：真实
+  Cloudflare SDK + 模拟 HTTP 传输。分页要覆盖 A/AAAA 两类，新建记录只断言参数形状
+  （zone_id、name/type/content、ttl、comment）。
 """
 
 import json
@@ -173,6 +174,32 @@ class TestPlanSync:
         with pytest.raises(DnsSyncError):
             cf_records.plan_sync(NAME, [], store)
         assert store.events == []  # 连读都没发生，更不会有删除
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "",
+            "  ",
+            "dns..example.com",
+            "dns .example.com",
+            "a" * 64 + ".example.com",
+            "dns\x01.example.com",
+            "dns\x7f.example.com",
+        ],
+    )
+    def test_invalid_record_name_raises_before_any_record_operation(self, name):
+        """记录名非法：在读取现有记录之前就拒绝，不把结构错误拖到逐条新增时才暴露。"""
+        store = FakeRecordStore()
+
+        with pytest.raises(DnsSyncError, match="记录名非法"):
+            cf_records.plan_sync(name, ["104.16.1.1"], store)
+
+        assert store.events == []
+
+    def test_absolute_record_name_with_root_dot_is_accepted(self):
+        """末尾根点（example.com.）是合法绝对名，不能因空 label 被误拒。"""
+        plan = cf_records.plan_sync("dns.example.com.", ["104.16.1.1"], FakeRecordStore())
+        assert plan.to_create == ["104.16.1.1"]
 
     def test_plan_inherits_proxied_from_existing_records_of_same_type(self):
         """现有同类记录 proxied 一致时沿用该值。"""
@@ -447,7 +474,7 @@ class TestCloudflareRecordStore:
         assert [call["zone_id"] for call in api.delete_calls] == ["zone-id", "zone-id"]
 
     def test_real_seam_pages_both_types_and_shapes_create(self, monkeypatch):
-        """跨真实 seam 的唯一一条测试：真实 SDK + 模拟 HTTP 传输。
+        """跨真实 seam 的一组测试之一：真实 SDK + 模拟 HTTP 传输。
 
         覆盖三件只有真实实现才会出错的事：分页遍历（A 25 条跨 3 页、AAAA 3 条跨 2 页）、
         管辖范围的请求参数（name 走精确匹配，退化成模糊匹配就会把整个 zone 算进管辖范围），
@@ -569,6 +596,23 @@ class TestCloudflareRecordStore:
 
         with pytest.raises(RecordNotFound):
             store.delete_record("rec-gone")
+
+    def test_delete_reraises_81044_without_measured_evidence(self, monkeypatch):
+        """81044 没有实测依据：即使响应体带这个码，也按普通 API 错误抛出，不能当删除成功。"""
+        monkeypatch.setattr(
+            cf_record_store,
+            "Cloudflare",
+            lambda api_token: Cloudflare(
+                api_token=api_token,
+                http_client=httpx.Client(transport=httpx.MockTransport(_error_handler(81044))),
+            ),
+        )
+        store = cf_record_store.CloudflareRecordStore(api_token="token", zone_id="zone-id")
+
+        with pytest.raises(APIStatusError) as excinfo:
+            store.delete_record("rec-gone")
+
+        assert not isinstance(excinfo.value, RecordNotFound)
 
     def test_delete_reraises_other_status_errors(self, monkeypatch):
         """5xx 等其它错误原样抛出：只有「记录不存在」才是幂等成功。"""
