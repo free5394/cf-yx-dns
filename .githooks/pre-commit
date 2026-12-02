@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # 提交前跑本仓库自己的检查，与 README「开发环境」和 CI 等价。
 #
 # 启用（每个克隆做一次）：
@@ -74,8 +74,9 @@ run() {
 isolate_index() {
   local staged unstaged overlap default_index current_index
   # Git 在普通提交时也会把 GIT_INDEX_FILE 指向 .git/index；只有它偏离默认 index
-  # （git commit -a/-o 的临时 index）时才退回工作树检查。
-  default_index=$(git rev-parse --git-path index)
+  # （git commit -a/-o 的临时 index）时才退回工作树检查。取默认 index 时必须先清掉
+  # GIT_INDEX_FILE——git rev-parse --git-path index 会直接回显这个环境变量。
+  default_index=$(unset GIT_INDEX_FILE; git rev-parse --git-path index)
   current_index=${GIT_INDEX_FILE:-$default_index}
   if [ -n "${GIT_INDEX_FILE:-}" ] && [ "$(realpath "$current_index" 2>/dev/null || printf '%s' "$current_index")" != "$(realpath "$default_index" 2>/dev/null || printf '%s' "$default_index")" ]; then
     echo "提示: 使用临时 index 的提交（git commit -a/-o），按工作树内容检查。" >&2
