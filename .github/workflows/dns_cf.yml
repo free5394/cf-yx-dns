@@ -57,6 +57,7 @@ jobs:
             # 本步只依赖 actions: write，与上面的告警没有先后依赖。
             - name: Delete old workflow runs
               if: always()
+              continue-on-error: true
               uses: Mattraks/delete-workflow-runs@0cf693bc9909e5e867ee8f27b813224ba862939c # v2
               with:
                   token: ${{ secrets.GITHUB_TOKEN }}
