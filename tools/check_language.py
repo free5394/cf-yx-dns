@@ -52,6 +52,8 @@ def scan_source(text, path="<memory>"):
         tree = ast.parse(text)
     except SyntaxError as e:
         return [f"{path}:{e.lineno}: 无法解析 Python 语法: {e.msg}"]
+    except ValueError as e:
+        return [f"{path}: 无法解析 Python 源码: {e}"]
 
     problems = []
     for lineno, line in enumerate(text.splitlines(), start=1):

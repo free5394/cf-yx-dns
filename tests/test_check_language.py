@@ -59,8 +59,8 @@ class TestMain:
         assert "通过" in capsys.readouterr().out
 
 
-class TestSyntaxErrors:
-    """语法错误要变成一条 problem，不能把 SyntaxError 抛到 main。"""
+class TestParseErrors:
+    """语法错误与含 NUL 字节的源码都要变成一条 problem，不能把异常抛到 main。"""
 
     def test_syntax_error_returns_single_problem(self):
         problems = check_language.scan_source("def broken(:\n", "bad.py")
@@ -85,6 +85,15 @@ class TestSyntaxErrors:
         out = capsys.readouterr().out
         assert "无法解析 Python 语法" in out
         assert "共 1 处" in out
+
+
+    def test_null_byte_returns_single_problem(self):
+        """含 NUL 的源码应折成一条 problem，而不是 traceback。"""
+        problems = check_language.scan_source("x = 1\x00", "bad.py")
+
+        assert len(problems) == 1
+        assert problems[0].startswith("bad.py:")
+        assert "无法解析 Python" in problems[0]
 
 
 class TestTargets:
