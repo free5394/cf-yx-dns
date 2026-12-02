@@ -35,9 +35,10 @@ def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
     请求带 ``follow_redirects=True``：来源地址常见 301/302（短链、CDN 边缘、http→https 升级），
     重定向不是失败，交给 ``httpx`` 跟到终点再判断状态码。
 
-    重试只针对**可能自愈**的失败——``httpx.HTTPError``（连接失败、超时、代理错误等）与 5xx，
-    按指数退避（1s/2s/4s/8s）重试，最后一次失败后不再等待。**4xx 是永久性客户端错误**
-    （404/403 之类，重试同一个地址不会变好），打印一次错误后立即返回 None，不进退避。
+    重试只针对**可能自愈**的失败——``httpx.HTTPError``（连接失败、超时、代理错误等）、5xx
+    与 408/429。408（请求超时）与 429（限流）是瞬时状态，按指数退避（1s/2s/4s/8s）重试，
+    最后一次失败后不再等待。其余 4xx 是永久性客户端错误（404/403 之类，重试同一个地址不会
+    变好），打印一次错误后立即返回 None，不进退避。
 
     ``max_retries < 1`` 是调用方参数错误：不请求、不退避，直接说明原因并返回 None，
     避免被 CLI 误报成「无法获取优选 IP」。
@@ -69,7 +70,7 @@ def fetch_ip_source(timeout=config.DEFAULT_TIMEOUT, max_retries=5):
             response = httpx.get(url, timeout=timeout, follow_redirects=True)
             if response.status_code == 200:
                 return response.text
-            if 400 <= response.status_code < 500:
+            if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
                 print(f"获取优选 IP 失败: HTTP {response.status_code}（客户端错误，不重试）")
                 return None
             print(f"获取优选 IP 失败 (尝试 {attempt + 1}/{max_retries}): HTTP {response.status_code}")

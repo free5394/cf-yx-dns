@@ -138,6 +138,25 @@ class TestFetchIpSource:
         assert ips.fetch_ip_source() == "<html>ok</html>"
         assert seen and all(seen)
 
+    @pytest.mark.parametrize("status_code", [408, 429])
+    def test_transient_client_error_retries(self, monkeypatch, capsys, status_code):
+        """408/429 是瞬时状态：应重试，而不是按永久 4xx 立即返回。"""
+        responses = [FakeResponse(status_code=status_code), FakeResponse("<html>ok</html>")]
+        calls = []
+        sleeps = []
+
+        def fake_get(url, timeout, follow_redirects):
+            calls.append(url)
+            return responses.pop(0)
+
+        monkeypatch.setattr(ips.httpx, "get", fake_get)
+        monkeypatch.setattr(ips.time, "sleep", sleeps.append)
+
+        assert ips.fetch_ip_source(max_retries=3) == "<html>ok</html>"
+        assert len(calls) == 2
+        assert sleeps == [1]
+        assert f"HTTP {status_code}" in capsys.readouterr().out
+
     @pytest.mark.parametrize("status_code", [400, 403, 404])
     def test_client_error_fails_fast_without_retry(self, monkeypatch, capsys, status_code):
         """4xx 是永久性客户端错误：只请求一次、不退避，直接返回 None 交回 CLI。"""
